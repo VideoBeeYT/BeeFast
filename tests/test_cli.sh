@@ -175,7 +175,7 @@ cli_fake() {
 }
 
 set +e
-cli_fake config --write --model-dir "$FAKE_MODEL_DIR" --drafter-dir "$FAKE_DRAFTER_DIR" --port 8097 --ctx 4096 >"$OUT" 2>&1
+cli_fake config --write --model-dir "$FAKE_MODEL_DIR" --drafter-dir "$FAKE_DRAFTER_DIR" --port 8097 --ctx 8192 >"$OUT" 2>&1
 RC=$?
 set -e
 if [ "$RC" -eq 0 ] && [ -f "$CFG" ]; then ok "beefast config --write creates config"; else bad "beefast config --write creates config (rc=$RC)"; cat "$OUT" >&2; fi
@@ -279,7 +279,7 @@ check_contains "serve dry-run sets VX_DFLASH2_VOCAB" "$OUT" "VX_DFLASH2_VOCAB="
 check_contains "serve dry-run uses tp_ep" "$OUT" "--parallel tp_ep"
 check_contains "serve dry-run uses stages 0,1" "$OUT" "--stages 0,1"
 check_contains "serve dry-run uses slots 1" "$OUT" "--slots 1"
-check_contains "serve dry-run uses ctx 4096" "$OUT" "--ctx 4096"
+check_contains "serve dry-run uses config BEEFAST_CTX 8192 (not bench ctx 4096)" "$OUT" "--ctx 8192"
 check_contains "serve dry-run uses port 8097" "$OUT" "--port 8097"
 check_contains "serve dry-run uses host 127.0.0.1" "$OUT" "--host 127.0.0.1"
 check_contains "serve dry-run uses no-relax" "$OUT" "--no-relax"

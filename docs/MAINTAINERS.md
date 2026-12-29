@@ -69,9 +69,8 @@ beefast serve                     # or: beefast bench all
 - Keep authored docs, generated visual scripts and README text pure ASCII with
   LF line endings. Do not reformat or "ASCII-fy" upstream source/tests
   unnecessarily; upstream UTF-8 strings/test data are intentional.
-- Preserve upstream MIT notices. BeeFast additions use the fork license in
-  Part 2 of `LICENSE` (MIT terms scoped to BeeFast additions only). See
-  `NOTICE.md`.
+- Preserve upstream MIT notices. BeeFast additions are also under the MIT
+  License in `LICENSE` (see `NOTICE.md` for attribution).
 - Never claim targets are reached (prefill target 6,000 tok/s, decode target
   500 tok/s are NOT reached), never invent benchmark numbers, and always state
   the rig/conditions when quoting results. Keep numbers consistent across

@@ -135,7 +135,7 @@ d.polygon([(sc(cx + 4), sc(cy - 20)), (sc(cx - 13), sc(cy + 3)), (sc(cx - 1), sc
 text(136, 32, "How BeeFast works", 62, "bold", TEXT)
 text(140, 108, "One installer, one CLI, Qwen4-35B-A3B speculative inference on Tesla V100 / V100S",
      23, "regular", MUTED)
-pill(W - 60, 52, "V100 + V100S (sm_70)", AMBER, anchor="ra")
+pill(W - 60, 52, "Tesla V100 (sm_70)", AMBER, anchor="ra")
 pill(W - 60 - 270, 52, "MIT + fork additions", PURPLE, anchor="ra")
 pill(W - 60 - 548, 52, "UNDER ACTIVE DEVELOPMENT", GREEN, anchor="ra")
 d.line([(sc(60), sc(166)), (sc(W - 60), sc(166))], fill=BORDER, width=sc(2))
@@ -187,7 +187,7 @@ text(rx + 24, my + 54, "Runtime assets and supported hardware", 15.5, "regular",
 chunks = [
     ("Model (VTQ 1.1, 4.0 bpw)", "Swift-Qwen4-35B-A3B: shard 1 core 17.95 GB + shard 2 PLE 11.52 GB (~28 GB disk).", GREEN),
     ("Drafter", "DFlash2-B16 directory (~790 MB) + qwen4_ko_vocab64k_ids.txt (block 16).", GREEN),
-    ("Host requirements", "Linux x86_64, CUDA 12.9, CMake 3.24+, Ninja, GCC/G++ 13, gold linker, Python 3, 16 GB host RAM (tight).", BLUE),
+    ("Host requirements", "Linux x86_64, CUDA 12.9, CMake 3.25+, Ninja, GCC/G++ 13, gold linker, Python 3, 16 GB host RAM (tight).", BLUE),
     ("GPUs", "2x Tesla V100-16GB (tested). V100S 32GB is sm_70 but UNTESTED - validate yourself; HBM clocks never changed.", AMBER),
 ]
 cy2 = my + 94

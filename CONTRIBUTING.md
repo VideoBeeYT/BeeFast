@@ -15,8 +15,8 @@ please keep changes small, reproducible, and honest about measurements.
 - Do not invent, round up, or cherry-pick benchmark numbers. Always state the
   rig, flags, warm-run protocol, and whether results are median/peak.
 - Preserve upstream MIT notices and third-party licenses in `LICENSE`,
-  `NOTICE.md`, and `THIRD_PARTY_NOTICES.md`. New BeeFast code follows Part 2
-  of `LICENSE`.
+  `NOTICE.md`, and `THIRD_PARTY_NOTICES.md`. New BeeFast code is also MIT
+  under `LICENSE`.
 - Hardware safety: ECC stays on, HBM stays stock, keep the power cap and
   chassis fan control active, and keep the UnderVolta guard/deadman armed.
   Never disable ECC or overclock HBM for a benchmark.
@@ -72,5 +72,5 @@ Then run `verify`/smoke tests and record benchmark numbers with the protocol in
 ## License
 
 By contributing, you agree that upstream portions remain under the upstream
-MIT license and original BeeFast additions are licensed under the BeeFast
-Fork License (MIT) in Part 2 of `LICENSE`.
+MIT license and original BeeFast additions are also licensed under the MIT
+License in `LICENSE`.

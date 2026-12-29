@@ -56,3 +56,6 @@ jobs:
 
       - name: Offline repository checks
         run: bash tests/check_repo.sh
+
+      - name: CLI behavior tests
+        run: bash tests/test_cli.sh

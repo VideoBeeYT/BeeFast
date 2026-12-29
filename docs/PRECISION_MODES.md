@@ -1,3 +1,5 @@
+> Upstream reference only (AmpereXceed / VoltaXceed). Mode details below may not match BeeFast's current Qwen4-only V100 path; see README.md and docs/RESULTS.md.
+
 # Precision Modes & Default-On Lossy Optimizations
 
 AmpereXceed separates numerical precision into five explicit runtime presets (`--mode exact|lossless|reproducible|default|fast`, or `VX_MODE`).

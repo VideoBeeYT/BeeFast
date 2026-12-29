@@ -223,7 +223,7 @@ def main():
         (60, "THE MODEL", BLUE, icon_chip, [
             "Swift-Qwen4-35B-A3B",
             "VTQ 1.1 4.0bpw quant",
-            "40 layers  |  4K context",
+            "40 layers  |  256K context",
             "F16 KV cache  |  PLE map",
         ]),
         (568, "THE KERNELS", GREEN, icon_stack, [

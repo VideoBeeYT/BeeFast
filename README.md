@@ -44,6 +44,9 @@ beefast serve                  # or: beefast bench all
 3. Serve the local OpenAI-compatible API (default `http://127.0.0.1:8094/v1`)
    or run the benchmark suite (`beefast bench all`).
 
+If `beefast` is not found after install, put `~/.local/bin` on your `PATH`:
+`export PATH="$HOME/.local/bin:$PATH"` (the installer prints this hint too).
+
 `beefast fetch` downloads the model and drafter into `~/models/beefast` and
 records paths in `~/.config/beefast/config` (sources: Hugging Face
 `Lithreal/Qwen4-35B-A3B-SWFT-VTQ`, subfolder
@@ -149,7 +152,6 @@ optimizations for the Qwen4 VTQ path:
   for RAM-only VFE undervolting and the V100 guard/deadman.
 - **Third-party:** see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md);
   attribution in [NOTICE.md](NOTICE.md).
-- **License:** upstream code remains MIT (Part 1 of [LICENSE](LICENSE)).
-  Original BeeFast additions are under the BeeFast Fork License (MIT) in Part 2
-  of [LICENSE](LICENSE). The fork license applies to the BeeFast additions only
-  and does not change upstream or third-party licenses.
+- **License:** MIT License (see [LICENSE](LICENSE)); upstream VoltaXceed and
+  CUDAXceed notices are preserved in [NOTICE.md](NOTICE.md), and BeeFast
+  additions are also MIT (Copyright (c) 2026 VideoBeeYT).

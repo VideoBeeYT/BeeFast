@@ -1210,17 +1210,22 @@ def check_gpu_checks(skip_gpu):
         add("WARN", "driver", "could not parse driver version from nvidia-smi")
     # Optional ECC / power snapshot, never fatal.
     try:
-        rc2, so2, _ = run_capture([nvidia_smi, "--query-gpu=ecc.mode.current,power.limit",
+        rc2, so2, _ = run_capture([nvidia_smi, "--query-gpu=name,ecc.mode.current,power.limit",
                                    "--format=csv,noheader"], timeout=10)
         if rc2 == 0 and so2.strip():
-            eccs, pwrs = [], []
+            eccs, pwr_rows = [], []
             for ln in so2.splitlines():
                 parts = [x.strip() for x in ln.split(",")]
-                if len(parts) >= 2:
+                if len(parts) >= 3:
+                    eccs.append(parts[1])
+                    m = re.match(r"([0-9.]+)", parts[2])
+                    if m:
+                        pwr_rows.append((parts[0], float(m.group(1))))
+                elif len(parts) == 2:
                     eccs.append(parts[0])
                     m = re.match(r"([0-9.]+)", parts[1])
                     if m:
-                        pwrs.append(float(m.group(1)))
+                        pwr_rows.append(("GPU", float(m.group(1))))
             if eccs:
                 if any(e.lower() == "enabled" for e in eccs) and all(e.lower() == "enabled" for e in eccs):
                     add("PASS", "ecc", "enabled on all detected GPUs")
@@ -1229,12 +1234,20 @@ def check_gpu_checks(skip_gpu):
                         "Keep ECC enabled for V100 safety.")
                 else:
                     add("PASS", "ecc", ", ".join(eccs))
-            if pwrs:
-                if max(pwrs) > 225.0:
-                    add("WARN", "power", "power limit up to %.0f W (rig reference: 200 W cap)" % max(pwrs),
-                        "The BeeFast rig uses a 200 W cap per V100.")
+            if pwr_rows:
+                bad = []
+                for name, p in pwr_rows:
+                    if "V100S" in name.upper():
+                        if p > 260.0:
+                            bad.append((name, p, "V100S stock 250 W cap"))
+                    elif p > 225.0:
+                        bad.append((name, p, "V100 rig reference 200 W cap"))
+                if bad:
+                    add("WARN", "power",
+                        "power limit %s" % "/".join("%.0f W (%s)" % (p, name) for name, p, _ in bad),
+                        "; ".join(sorted(set(hint for _, _, hint in bad))) + ".")
                 else:
-                    add("PASS", "power", "power limit %s W" % "/".join("%.0f" % x for x in pwrs))
+                    add("PASS", "power", "power limit %s W" % "/".join("%.0f" % p for _, p in pwr_rows))
     except Exception:
         pass
     return checks
@@ -1642,7 +1655,7 @@ def cmd_serve(args, g):
         out("[beefast] NOTE: DFlash2 drafter/vocab not found; serving without speculative drafter (decode will be slower).")
         out("          Install it with 'beefast fetch' for the tuned decode path.")
     try:
-        ctx = int(args.ctx if args.ctx is not None else cfg.get("BEEFAST_BENCH_CTX", "4096"))
+        ctx = int(args.ctx if args.ctx is not None else cfg.get("BEEFAST_CTX", "262144"))
         port = int(args.port if args.port is not None else cfg["BEEFAST_PORT"])
     except ValueError:
         raise CliError("ctx and port must be integers")

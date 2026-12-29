@@ -2,8 +2,9 @@
 # BeeFast incremental rebuild helper.
 # Usage: scripts/bee-rebuild.sh [target] [-- extra ninja args]
 #   target defaults to vx (the only target needed for serving/benchmarking).
-#   For the minimal Qwen4-only binary: BEE_PRESET=bee-qwen4 scripts/bee-rebuild.sh vx
-#   (or BEE_BUILD_DIR=$PWD/build-qwen4). Only changed TUs are recompiled, then archive + gold link.
+#   Default preset/build dir: bee-qwen4 / build-qwen4 (the BeeFast install).
+#   Other presets: BEE_PRESET=bee or BEE_PRESET=bee-lean; or set BEE_BUILD_DIR.
+#   Only changed TUs are recompiled, then archive + gold link.
 #   Example: scripts/bee-rebuild.sh vx
 #            scripts/bee-rebuild.sh vx -- -d explain
 # After editing a source file, ninja rebuilds only that TU + dependent archive + link (gold).
@@ -12,7 +13,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-PRESET="${BEE_PRESET:-bee}"
+PRESET="${BEE_PRESET:-bee-qwen4}"
 BUILD_DIR="${BEE_BUILD_DIR:-$ROOT/build-bee}"
 if [ -z "${BEE_BUILD_DIR:-}" ]; then
   case "$PRESET" in

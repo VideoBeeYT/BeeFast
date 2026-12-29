@@ -74,7 +74,7 @@ def main():
         ]),
         (1076, "OPEN + SAFE", base.BLUE, base.icon_chip, [
             "Source, tests, CI and quickstart docs",
-            "V100 + V100S (sm_70) UnderVolta guard",
+            "Tesla V100 (sm_70) UnderVolta guard",
             "Per-card undervolt, ECC on, HBM stock",
         ]),
     ]

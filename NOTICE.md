@@ -14,7 +14,7 @@ endorsed by the upstream VoltaXceed or CUDAXceed authors.
   `f4e014eb86e4bec1faa93aeb49112311f9664995`
   (`chore(v1.1.0): sync from CUDAXceed 004280d ...`).
 
-The upstream MIT license text is preserved verbatim as Part 1 of
+The upstream MIT license text and copyright notices are preserved in
 [`LICENSE`](LICENSE). Upstream copyright and license notices in source files
 and vendored third-party components are left in place.
 
@@ -22,14 +22,13 @@ and vendored third-party components are left in place.
 
 Original BeeFast additions (kernel, loader, build-system, tooling and
 documentation changes authored for this fork) are Copyright (c) 2026
-VideoBeeYT and are released under the BeeFast Fork License (MIT) in Part 2 of
-[`LICENSE`](LICENSE).
+VideoBeeYT and are released under the MIT License, the same terms as the
+upstream code in [`LICENSE`](LICENSE).
 
-Part 2 is scoped to the BeeFast additions only. It does not modify,
-limit, or replace the upstream MIT license covering VoltaXceed/CUDAXceed
-code, and it does not modify any third-party license. The snapshot was taken
-from the BeeFast working tree on 2026-12-29, including the then-uncommitted
-fixes in `src/prefill/pf_engine.cuh` and `src/prefill/tpep_pf_ops.cu`.
+The BeeFast additions do not modify, limit, or replace the upstream MIT
+license covering VoltaXceed/CUDAXceed code, and do not modify any
+third-party license. The snapshot was taken from the BeeFast working tree on
+2026-12-29.
 
 ## UnderVolta
 

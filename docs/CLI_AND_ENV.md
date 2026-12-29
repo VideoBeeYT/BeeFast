@@ -1,3 +1,5 @@
+> Upstream reference only (CUDAXceed / VoltaXceed). Commands and paths below may not match BeeFast's Qwen4-only V100 build; use README.md, docs/QUICKSTART.md and docs/BUILD.md for BeeFast.
+
 # Build Instructions, CLI Reference & Environment Variables
 
 ---

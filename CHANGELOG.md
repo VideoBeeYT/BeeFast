@@ -13,6 +13,11 @@ All notable changes to BeeFast are documented here.
   same offsets; GPU1 +300 remains banned.
 - **License:** remove the Anthropic/Claude-specific restriction and exception;
   both repos now use plain MIT terms.
+- **CLI/docs audit fixes:** `beefast serve` now uses the documented
+  `BEEFAST_CTX` default (262144 = 256K) instead of the 4096 benchmark context;
+  `beefast doctor` accepts stock V100S 250 W caps; `scripts/bee-rebuild.sh`
+  defaults to `bee-qwen4`; `LICENSE` is standard MIT so GitHub detects MIT;
+  CI now runs `tests/test_cli.sh`; QUICKSTART/AGENTS/image wording corrected.
 - **Docs for AI agents:** `AGENTS.md` is now a user-facing AI-agent
   installation, setup and troubleshooting playbook (linked prominently in
   `README.md`); contributor/maintainer notes moved to `docs/MAINTAINERS.md`.

@@ -47,8 +47,8 @@ Useful installer options (see `./install.sh --help` for all):
 | `--port N`, `--ctx N` | Pre-seed default serve port/context |
 | `--yes` | Non-interactive |
 
-Upgrading later: `git pull` then `./install.sh` (or rebuild with
-`ninja -C build-qwen4 -j6 vx` / `scripts/bee-rebuild.sh vx`).
+Upgrading later: `git pull` then `./install.sh` (incremental rebuild:
+`BEE_PRESET=bee-qwen4 bash scripts/bee-rebuild.sh vx`, which targets `build-qwen4`, then `./install.sh --skip-build`).
 
 ## 2. Fetch model and drafter, then check
 

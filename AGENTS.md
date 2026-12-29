@@ -162,14 +162,14 @@ run `beefast keeper status` first.
   stays stock (~1107 MHz). Never change HBM clocks. Keep power caps normal
   (V100 200 W, V100S stock 250 W) and keep cooling working (passive cards need
   chassis fans; 85% PWM on the tested Fintek F71889A box).
-- **If Undervolta is installed:** keep its guard and deadman services armed.
+- **If UnderVolta is installed:** keep its guard and deadman services armed.
   Offsets are card-specific; a matching vBIOS does not make an offset safe.
   The reference rig runs GPU0 +200 / GPU1 +200 after a 300 s soak (GPU1 failed
   a soak at +300), but new cards should start at the uniform +100 floor, verify,
   run a 300 s hard soak, and back off on any anomaly. Never raise offsets
   without re-verifying. V100S undervolting is untested.
 - **Do not run GPU-heavy jobs on top of another server or benchmark.** Stop
-  competing processes first. Do not run documentation-only tasks on the GPU.
+  competing processes first. Do not run GPU workloads just to test documentation.
 - **16 GB host RAM is tight.** The PLE keeper locks about 11.5 GB; stop it if
   the user needs memory for something else, and avoid parallel builds with it
   running.
@@ -186,11 +186,11 @@ run `beefast keeper status` first.
 | `install.sh` fails on missing CUDA/CMake/Ninja/GCC/gold | Install the missing build dependency, check `docs/BUILD.md`, then rerun `./install.sh`. Do not force a different preset on this V100 build. |
 | Build killed / out of memory on a 16 GB host | Stop the keeper and other memory users; rerun `./install.sh --jobs 2` (or `--skip-build` if a working `build-qwen4/vx` exists). |
 | `beefast doctor` says model/drafter missing | Run `beefast fetch` (after asking about the ~28 GB download) or `beefast config --model-dir DIR --drafter-dir DIR --write`; inspect paths with `beefast config --show-paths`. |
-| Port already in use / server will not start | Run `beefast stop`, choose another port with `beefast serve --port 8095` or `beefast config --port 8095 --write`, and read `beefast logs`. |
+| Port already in use / server will not start | Run `beefast stop`, choose another port with `beefast serve --port 8095` or `beefast config --port 8095 --write`, and copy the foreground serve output (or read `beefast logs` for keeper/bench logs). |
 | CUDA out of memory at long context | Lower `--ctx` (for example `--ctx 65536` or `131072`), try `--no-keeper` if host RAM is short, or `--no-drafter` for a diagnostic run. Do not promise 1M context yet. |
 | Decode slower than expected | Check `beefast keeper status` and whether the PLE table is resident; check `nvidia-smi` temperatures/clocks/power throttling and competing processes; rerun `beefast bench decode` without other load. Do not invent speed numbers. |
 | Undervolt fault / Xid / ECC error / `emergency.lock: PRESENT` | Stop serving/benchmarking (`beefast stop`). Do not ignore or clear faults blindly. Read UnderVolta's recovery guide and `nvidia-smi -q -d ECC,PAGE_RETIREMENT`, `/var/log/v100-guard.log`, `/var/log/v100-emergency-latest.log`. Lower or revert offsets only per UnderVolta's recovery steps; a reboot plus `sudo bee-undervolt uninstall --yes` returns to stock firmware. |
-| Model answers look wrong / crashes | First try `--no-relax` (benchmarks use strict lossless mode) and `--no-drafter` to rule out the speculative drafter; check `beefast logs` and model/drafter revision. Do not hide mismatches by enabling relaxed or lossy flags without telling the user. |
+| Model answers look wrong / crashes | `beefast serve` already runs strict lossless `--no-relax`; retry with `beefast serve --no-drafter` to rule out the speculative drafter, run `beefast doctor`, and check the model/drafter files. Use `--extra-args` only for raw engine flags. Do not hide mismatches by enabling relaxed or lossy flags without telling the user. |
 | General troubleshooting | Read `docs/TROUBLESHOOTING.md`, `docs/QUICKSTART.md` and `docs/RESULTS.md`; run `beefast doctor`. |
 
 ## What this repo contains (orientation)
@@ -210,8 +210,8 @@ run `beefast keeper status` first.
 
 ## License and credits
 
-Upstream VoltaXceed code is MIT; BeeFast additions are under the BeeFast Fork
-License (MIT) in Part 2 of `LICENSE`. Model weights and the DFlash2 drafter are
+VoltaXceed code and BeeFast additions are both under the MIT License in
+`LICENSE` (notices in `NOTICE.md`). Model weights and the DFlash2 drafter are
 not included and remain under their own licenses/terms on Hugging Face; check
 those before downloading or redistributing. See `NOTICE.md`,
 `THIRD_PARTY_NOTICES.md` and `README.md` for credits.

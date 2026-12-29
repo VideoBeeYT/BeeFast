@@ -201,7 +201,7 @@ switch flags (`--stage-link host` decode vs `p2p` prefill, `VX_TP_HOST_FP16=0`,
 ## Target status
 
 - Prefill 6,000 tok/s milestone: **reached** (6,055 tok/s, 0.676 s); next stretch target 6,500 tok/s is **not reached** (93%).
-- Prefill notes: P1 direct FP16 attention output, P2 fused VTQ gate+up+SiLU, P3 RS+inject + HC norm fusion (default on; `VX_PF_ATTN_F16_OUT=0` / `VX_PF_MOE_GU_FUSED=0` / `VX_PF_FUSE_RS_NORM=0` disable), plus WY2 GDN gave 5,757 -> 5,907 -> 6,055 tok/s. Experimental P4 AG overlap / P5 2-head FA2 / P6 FFN overlap were slower and are not shipped. int8 P2P wire (`VX_PF_WIRE_I8=1`) was slower (5,210) and stays off; WY CH=64 was 5,866, keep CH=32.
+- Prefill notes: P1 direct FP16 attention output + P3 RS+inject/HC norm fusion gave the measured win (default on; `VX_PF_ATTN_F16_OUT=0` / `VX_PF_FUSE_RS_NORM=0` disable); P2 fused VTQ gate+up+SiLU is fallback-only and did not run on the cuBLAS-default hot path. Plus WY2 GDN: 5,757 -> 5,907 -> 6,055 tok/s. Experimental P4 AG overlap / P5 2-head FA2 / P6 FFN overlap were slower and are not shipped. int8 P2P wire (`VX_PF_WIRE_I8=1`) was slower (5,210) and stays off; WY CH=64 was 5,866, keep CH=32.
 - Decode target 500 tok/s: **not reached** (403.8 median / 422.1 peak, ~81%).
 - Results are for one rig/card pair only; V100S is untested; see
   `docs/RESULTS.md` and `docs/BUILD.md` before changing anything.

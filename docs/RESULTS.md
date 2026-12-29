@@ -119,8 +119,9 @@ unset VX_DRAFTER VX_DFLASH2_MODEL VX_DFLASH2_VOCAB VX_DFLASH2_BLOCK 2>/dev/null 
 
 Latest run: **6,055 tok/s** (0.676 s for 4,096 tokens) with:
 - **P1** direct FP16 attention output GEMM (skips FP32 output + `pack_ybuf`),
-- **P2** fused VTQ gate+up+SiLU (existing Volta fused kernel + pre-rotated hbuf),
 - **P3** fused RS+inject with next-layer HC norm (one hyper pass),
+- P2 fused VTQ gate+up+SiLU is included for the non-cuBLAS fallback path but
+  does not run on the current cuBLAS-default hot path; measured gain was P1+P3.
 - Volta two-stage WY GDN, FP16 P2P wire, dense-all Volta FA2, cuBLAS VTQ MoE.
 
 Next token remained `23683`; 0 failures. The 5,907 tok/s (0.693 s) step added
@@ -198,7 +199,7 @@ snapshot.
 
 | Goal | Current | Needed | Ideas / status |
 | --- | ---: | ---: | --- |
-| Prefill 4K | **6,055 tok/s (0.676 s)** | 6,500 tok/s stretch (~0.630 s) | 6,000 milestone reached. P1+P2+P3 cut 5,907 -> 6,055 tok/s; remaining ~46 ms to 6,500. P4-P6 overlap/FA2 experiments were slower; next: profile remaining P2P/experts/GDN gaps. Not done |
+| Prefill 4K | **6,055 tok/s (0.676 s)** | 6,500 tok/s stretch (~0.630 s) | 6,000 milestone reached. P1+P3 cut 5,907 -> 6,055 tok/s; remaining ~46 ms to 6,500. P4-P6 overlap/FA2 experiments were slower; next: profile remaining P2P/experts/GDN gaps. Not done |
 | Decode | 403.8 median / 422.1 peak | 500 tok/s | At E[tau] ~9.7, 500 tok/s needs ~19.4 ms/window vs ~24.3 ms; verify dominates (MoE ~10 ms, GDN ~5.3 ms, QSA ~4.3 ms, draft ~1.5 ms) |
 | TTFT | 121 ms | Lower | Draft prep and verify pipeline warm-up; not optimized yet |
 | Wider evaluation | 1 prompt, 3 reps | More prompts/kinds | Structured, prose, multi-context runs not done |

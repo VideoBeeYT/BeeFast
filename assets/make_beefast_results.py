@@ -200,7 +200,7 @@ def main():
     c.text(94, 414, "NEXT TARGET 6,500 TOK/S", 13, "bold", DIM)
     c.text(706, 414, "93%", 13, "bold", BLUE, anchor="ra")
     progress_bar(c, 94, 438, 612, 6055.0 / 6500.0, BLUE)
-    c.text(94, 462, "P1-P3 prefill  |  WY2 GDN  |  dense-all Volta FA2  |  cuBLAS MoE",
+    c.text(94, 462, "P1+P3 prefill  |  WY2 GDN  |  dense-all Volta FA2  |  cuBLAS MoE",
            14.5, "regular", MUTED)
 
     # decode card
@@ -229,7 +229,7 @@ def main():
         (568, "THE KERNELS", GREEN, icon_stack, [
             "VTQ QP arena + direct decode",
             "Fused hc3 VTQ  |  GDN/QSA fuse",
-            "P1-P3 prefill  |  WY2 GDN",
+            "P1+P3 prefill  |  WY2 GDN",
             "Volta FA2  |  cuBLAS MoE  |  P2P",
         ]),
         (1076, "THE RIG", PURPLE, icon_wave, [

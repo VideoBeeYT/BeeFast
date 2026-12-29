@@ -94,9 +94,10 @@ optimizations for the Qwen4 VTQ path:
 - **Faster VTQ decode:** QP arena + Volta direct decode bridge, fused hc3
   expert path, GDN norm fusion, QSA all-fuse, DFlash2-B16 speculative decode.
 - **256K context by default.** `beefast serve` starts with `--ctx 262144` and F16 KV; the 4096-token prefill/decode benchmarks remain the speed reference. Override with `--ctx` (256..1048576).
-- **Faster prefill (6,000+ tok/s):** P1 direct FP16 attention output, P2 fused
-  VTQ gate+up+SiLU, P3 RS+inject + HC norm fusion, Volta WY2 GDN, Volta FA2
-  dense + sparse attention, cuBLAS grouped MoE, TP-EP 2 P2P and `--opt-in pf_hi`.
+- **Faster prefill (6,000+ tok/s):** P1 direct FP16 attention output, P3
+  RS+inject + HC norm fusion (P2 fallback VTQ fusion for non-cuBLAS path),
+  Volta WY2 GDN, Volta FA2 dense + sparse attention, cuBLAS grouped MoE,
+  TP-EP 2 P2P and `--opt-in pf_hi`.
 - **Host-mapped PLE:** the 11.52 GB per-layer-embedding table maps from shard 2
   in host page cache (`ple-keeper` can warm and `mlock()` it on 16 GB hosts).
 - **One friendly CLI:** `beefast` wraps fetch/doctor/serve/bench/keeper and

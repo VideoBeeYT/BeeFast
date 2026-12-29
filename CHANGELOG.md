@@ -14,9 +14,10 @@ versioning and every release has a matching git tag and GitHub Release; see
 - **Winning prefill patches (default on):**
   - P1 direct FP16 attention output GEMM (skips the FP32 attention-output
     write and `pack_ybuf` round-trip).
-  - P2 fused VTQ gate+up+SiLU using the existing Volta fused kernel and
-    pre-rotated hbuf prep.
   - P3 fused RS+inject with next-layer HC norm (single hyper pass).
+  - P2 (fallback fused VTQ gate+up+SiLU) is included for the non-cuBLAS path
+    but does not run on the current cuBLAS-default hot path; measured gain came
+    from P1+P3.
 - **Rejected in A/B (not shipped/default off in experiments):** P4 AG-overlap
   + local projections, P5 2-head dense FA2, P6 FFN AG/shared overlap were all
   slower than baseline in the combined run; int8 P2P wire (5,210 tok/s) and

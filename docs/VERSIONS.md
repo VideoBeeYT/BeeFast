@@ -8,7 +8,7 @@ measured results below. The machine-readable current version is [VERSION](../VER
 | --- | --- | --- | --- | --- | --- |
 | [v0.1.0](https://github.com/VideoBeeYT/BeeFast/releases/tag/v0.1.0) | 2026-12-29 | 5,757 tok/s (0.711 s) | 403.8 / 422.1 tok/s | 256K verified | Initial public snapshot: Qwen4-only V100 build, installer/CLI, docs, tests, DFlash2-B16 defaults |
 | [v0.2.0](https://github.com/VideoBeeYT/BeeFast/releases/tag/v0.2.0) | 2026-12-29 | 5,907 tok/s (0.693 s) | 403.8 / 422.1 tok/s | 256K verified | Volta two-stage WY GDN wired (5,757 -> 5,907); user-facing AGENTS playbook; MIT cleanup; CLI/doctor audit fixes; rig +200/+200 |
-| [v0.3.0](https://github.com/VideoBeeYT/BeeFast/releases/tag/v0.3.0) | 2026-12-29 | **6,055 tok/s (0.676 s)** | 403.8 / 422.1 tok/s | 256K verified | **6,000 tok/s prefill milestone broken:** P1 direct FP16 attention output, P2 fused VTQ gate+up+SiLU, P3 RS+inject+HC norm fusion; P4-P6 rejected as slower; version tracking + milestone art |
+| [v0.3.0](https://github.com/VideoBeeYT/BeeFast/releases/tag/v0.3.0) | 2026-12-29 | **6,055 tok/s (0.676 s)** | 403.8 / 422.1 tok/s | 256K verified | **6,000 tok/s prefill milestone broken:** P1 direct FP16 attention output + P3 RS+inject+HC norm fusion (P2 fallback VTQ fusion not active on cuBLAS hot path); P4-P6 rejected as slower; version tracking + milestone art |
 | Next (planned) | TBD | target 6,500 tok/s | target 500 tok/s | target 1M streaming | Remaining prefill gap ~46 ms; decode verify fusion, drafter retrain (dflash2 on 2x RTX PRO 6000 in progress), 1M int8 streaming, GPU cohere vision, load-time and easy-update improvements |
 
 ## Reading the numbers

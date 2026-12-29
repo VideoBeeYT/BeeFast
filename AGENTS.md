@@ -41,11 +41,11 @@ orientation for contributors and coding agents.
 
 - ECC stays on. Do not disable ECC or ignore new corrected/uncorrected errors
   or retired pages.
-- HBM stays at stock 877.5 MHz. Never overclock HBM, especially GPU1 (it had
+- HBM stays at stock 877.5 MHz (V100). Never overclock HBM, especially GPU1 (it had
   recovered retired HBM pages in its history). SM stays at stock 1380 MHz.
 - Keep the 200 W power cap and 85% chassis fan duty. V100 cards are passive.
 - Keep the UnderVolta guard/deadman armed while serving or benchmarking. The
-  +200 (GPU0) / +300 (GPU1) VFE undervolt is card-specific; do not raise it
+  +200 (GPU0) / +100 (GPU1) VFE offsets are card-specific (GPU1 +300 failed a 300 s soak); do not raise them
   without re-running verification and the hard stress test.
 - Do not run heavy GPU jobs while another benchmark or server is active. Stop
   competing services first and check `nvidia-smi` health before timing runs.
@@ -92,7 +92,7 @@ export VX_AUTO_VRAM_PLAN=0
 export VX_ASSETS_DIR="$PWD/assets"
 ```
 
-Decode (392.5 median / 396.1 peak tok/s on the test rig):
+Decode (403.8 median / 422.1 peak tok/s on the test rig):
 
 ```bash
 export VX_TP_HOST_FP16=0
@@ -122,7 +122,7 @@ gcc -O2 -Wall -Wextra -pthread -o ple-keeper tools/ple_keeper.c
   --status-file /run/beefast/ple.json --threads 8
 ```
 
-Prefill (4,513 tok/s, 0.907 s for 4,096 tokens, warm steady):
+Prefill (4,895 tok/s, 0.836 s for 4,096 tokens, warm steady):
 
 ```bash
 export VX_TP_HOST_FP16=0
@@ -149,7 +149,7 @@ prefill, `VX_TP_HOST_FP16=0`, `--no-relax`, etc.) when comparing numbers.
 
 ## Target status
 
-- Prefill target 6,000 tok/s (4K): not reached (4,513 tok/s, 75%).
-- Decode target 500 tok/s: not reached (392.5 median / 396.1 peak, 79%).
+- Prefill target 6,000 tok/s (4K): not reached (4,895 tok/s, 82%).
+- Decode target 500 tok/s: not reached (403.8 median / 422.1 peak, 81%).
 - Results are for one rig/card pair only; see `docs/RESULTS.md` and
   `docs/BUILD.md` before changing anything.

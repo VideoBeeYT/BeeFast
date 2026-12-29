@@ -216,6 +216,8 @@ void pf_tpep_prep_x_dyn(const float* x, int K, int max_npos, const int32_t* n_ti
 // Sequence-Parallel HC mix + NVLink AllGather / ReduceScatter+Inject / End-of-pass Hyper AllGather
 void pf_tpep_hc_mix_sp(const float* mw, const float* normed, kern::Dims d, int n_loc,
                        float* wire_out, float* fp32_loc_out, bool hilo, cudaStream_t s);
+void pf_tpep_hc_mix_sp_f16(const float* mw_f16, const float* normed_f16, kern::Dims d, int n_loc,
+                           float* wire_out, float* fp32_loc_out, bool hilo, cudaStream_t s);
 void pf_tpep_ag_mixed(const PfTpEpView& view, int slot, uint64_t seq, int n, float* mixed,
                       bool hilo, cudaStream_t s);
 void pf_tpep_ag_ffn(const PfTpEpView& view, int slot, uint64_t seq, int n, int k_keep, float* mixed,

@@ -281,7 +281,7 @@ static int pf_tpep_prof_dev() {
 }
 
 struct TpProf {
-  static constexpr int kMaxCats = 36;
+  static constexpr int kMaxCats = 40;
   struct Rec { int cat; cudaEvent_t e0, e1; };
   std::mutex mu;
   int dev = 0;
@@ -4009,11 +4009,13 @@ bool pf_tpep_try_launch_qsa_attn_ampere(int cc_major, int optin_smem, bool is_de
 #if defined(CX_ARCH_PACK_VOLTA)
   if (cc_major == 7 && d.hd == 256 && d.q_heads > 0 && d.kv_heads > 0 && (d.q_heads % d.kv_heads) == 0) {
     if (is_dense_causal) {
+      ProfScope ps_f(37, "qsa_fa2_dense", s);
       if (vx::gpu::volta_fa2::try_launch_fa2_dense_volta(cc_major, 0, n_rows, s, rows, slots, p, ql, q, qg, d, att, hilo)) {
         VX_CK(cudaGetLastError());
         return true;
       }
     } else if (sel && n_sel) {
+      ProfScope ps_f(38, "qsa_fa2_sparse", s);
       if (vx::gpu::volta_fa2::try_launch_fa2_sparse_volta(cc_major, 0, n_rows, s, rows, slots, p, ql, q, qg,
                                                           sel, n_sel, sel_stride, d, att, hilo)) {
         VX_CK(cudaGetLastError());
@@ -4398,6 +4400,39 @@ void pf_tpep_prep_x_dyn(const float* x, int K, int max_npos, const int32_t* n_ti
   VX_CK(cudaGetLastError());
 }
 
+__global__ void __launch_bounds__(160) pf_tpep_hc_mix_sp_f16_kernel(
+    const __half* __restrict__ mw, const __half* __restrict__ normed, int H, int HC, int n_loc,
+    float* __restrict__ wire_out, float* __restrict__ fp32_loc_out) {
+  const int r = blockIdx.y;
+  const int h4 = H >> 2;
+  const int i4 = blockIdx.x * blockDim.x + threadIdx.x;
+  if (r >= n_loc || i4 >= h4) return;
+  const int hch4 = HC * h4;
+  const uint2* mw2 = reinterpret_cast<const uint2*>(mw) + static_cast<size_t>(r) * hch4;
+  const uint2* nm2 = reinterpret_cast<const uint2*>(normed) + static_cast<size_t>(r) * hch4;
+  float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+  for (int sc = 0; sc < HC; ++sc) {
+    const uint2 rm = mw2[static_cast<size_t>(sc) * h4 + i4];
+    const uint2 rn = nm2[static_cast<size_t>(sc) * h4 + i4];
+    const float2 m0 = __half22float2(*reinterpret_cast<const __half2*>(&rm.x));
+    const float2 m1 = __half22float2(*reinterpret_cast<const __half2*>(&rm.y));
+    const float2 x0 = __half22float2(*reinterpret_cast<const __half2*>(&rn.x));
+    const float2 x1 = __half22float2(*reinterpret_cast<const __half2*>(&rn.y));
+    acc.x += sigmoid_f(m0.x) * x0.x;
+    acc.y += sigmoid_f(m0.y) * x0.y;
+    acc.z += sigmoid_f(m1.x) * x1.x;
+    acc.w += sigmoid_f(m1.y) * x1.y;
+  }
+  const float inv_hc = 1.f / static_cast<float>(HC);
+  acc.x *= inv_hc; acc.y *= inv_hc; acc.z *= inv_hc; acc.w *= inv_hc;
+  const size_t o4 = static_cast<size_t>(r) * h4 + i4;
+  if (fp32_loc_out) reinterpret_cast<float4*>(fp32_loc_out)[o4] = acc;
+  const __half2 h0 = __floats2half2_rn(acc.x, acc.y);
+  const __half2 h1 = __floats2half2_rn(acc.z, acc.w);
+  reinterpret_cast<uint2*>(wire_out)[o4] =
+      make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+}
+
 void pf_tpep_hc_mix_sp(const float* mw, const float* normed, Dims d, int n_loc,
                        float* wire_out, float* fp32_loc_out, bool hilo, cudaStream_t s) {
   if (n_loc <= 0) return;
@@ -4408,6 +4443,19 @@ void pf_tpep_hc_mix_sp(const float* mw, const float* normed, Dims d, int n_loc,
     pf_tpep_hc_mix_sp_kernel<true><<<g, bdim, 0, s>>>(mw, normed, d.H, d.HC, n_loc, wire_out, fp32_loc_out);
   else
     pf_tpep_hc_mix_sp_kernel<false><<<g, bdim, 0, s>>>(mw, normed, d.H, d.HC, n_loc, wire_out, fp32_loc_out);
+  VX_CK(cudaGetLastError());
+}
+
+void pf_tpep_hc_mix_sp_f16(const float* mw_f16, const float* normed_f16, Dims d, int n_loc, float* wire_out,
+                           float* fp32_loc_out, bool hilo, cudaStream_t s) {
+  (void)hilo;
+  if (n_loc <= 0) return;
+  const int h4 = d.H >> 2;
+  const int bdim = (h4 % 160 == 0) ? 160 : 128;
+  const dim3 g(static_cast<unsigned>((h4 + bdim - 1) / bdim), static_cast<unsigned>(n_loc));
+  pf_tpep_hc_mix_sp_f16_kernel<<<g, bdim, 0, s>>>(
+      reinterpret_cast<const __half*>(mw_f16), reinterpret_cast<const __half*>(normed_f16),
+      d.H, d.HC, n_loc, wire_out, fp32_loc_out);
   VX_CK(cudaGetLastError());
 }
 
@@ -4584,7 +4632,7 @@ void pf_tpep_ag_mixed(const PfTpEpView& view, int slot, uint64_t seq, int n, flo
   }
   { ProfScope ps(7, "ar_bar1", s); pf_tpep_barrier_kernel<<<1, 32, 0, s>>>(view, fslot, seq); }
   {
-    ProfScope ps(10, "sp_ag_mixed", s);
+    ProfScope ps(36, "sp_ag_mixed", s);
     const int tiles_x = (h4 + bdim - 1) / bdim;
     const dim3 g(static_cast<unsigned>(view.world * tiles_x), max_n_loc);
     if (fp16_w) pf_tpep_ag_mixed_kernel<true><<<g, bdim, 0, s>>>(view, slot, n, mixed, x_hi_out, nullptr);
@@ -4763,7 +4811,7 @@ void pf_tpep_ag_ffn(const PfTpEpView& view, int slot, uint64_t seq, int n, int k
   }
   { ProfScope ps(7, "ar_bar1", s); pf_tpep_barrier_kernel<<<1, 32, 0, s>>>(view, fslot, seq); }
   {
-    ProfScope ps(10, "sp_ag_mixed", s);
+    ProfScope ps(36, "sp_ag_mixed", s);
     const int tiles_x = (h4 + bdim - 1) / bdim;
     const dim3 g(static_cast<unsigned>(view.world * tiles_x), max_n_loc);
     if (fp16_w) pf_tpep_ag_mixed_kernel<true><<<g, bdim, 0, s>>>(view, slot, n, mixed, nullptr, nullptr);
@@ -4892,11 +4940,16 @@ void pf_tpep_rs_inject(const PfTpEpView& view, int slot, uint64_t seq, int n, co
   const int fslot = static_cast<int>(seq & 3ull);
   { ProfScope ps(7, "ar_bar1", s); pf_tpep_barrier_kernel<<<1, 32, 0, s>>>(view, fslot, seq); }
   if (n_loc > 0) {
-    ProfScope ps(8, "sp_rs_inj", s);
+    ProfScope ps(35, "sp_rs_inj", s);
     const int h4 = view.H >> 2;
     const int bdim = (h4 % 160 == 0) ? 160 : 128;
-    pf_tpep_rs_inject_kernel<false><<<dim3((h4 + bdim - 1) / bdim, n_loc), bdim, 0, s>>>(
-        view, slot, n, r_lo, n_loc, inj_loc, hy);
+    const bool fp16_w = pf_tpep_fp16_wire_enabled(hilo) && !repro_or_exact;
+    if (fp16_w)
+      pf_tpep_rs_inject_kernel<true><<<dim3((h4 + bdim - 1) / bdim, n_loc), bdim, 0, s>>>(
+          view, slot, n, r_lo, n_loc, inj_loc, hy);
+    else
+      pf_tpep_rs_inject_kernel<false><<<dim3((h4 + bdim - 1) / bdim, n_loc), bdim, 0, s>>>(
+          view, slot, n, r_lo, n_loc, inj_loc, hy);
   }
   VX_CK(cudaGetLastError());
 }
@@ -4932,7 +4985,7 @@ void pf_tpep_moe_combine_rs_inject(const PfTpEpView& view, int slot, uint64_t se
   const int fslot = static_cast<int>(seq & 3ull);
   { ProfScope ps(7, "ar_bar1", s); pf_tpep_barrier_kernel<<<1, 32, 0, s>>>(view, fslot, seq); }
   if (n_loc > 0) {
-    ProfScope ps(8, "sp_rs_inj", s);
+    ProfScope ps(35, "sp_rs_inj", s);
     if (fp16_w)
       pf_tpep_rs_inject_kernel<true><<<dim3((h4 + bdim - 1) / bdim, n_loc), bdim, 0, s>>>(
           view, slot, n, r_lo, n_loc, inj_loc, hy);

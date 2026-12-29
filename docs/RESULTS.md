@@ -7,11 +7,11 @@ test rig described here; they have not been independently reproduced.
 
 | Metric | Result | Target | Status |
 | --- | ---: | ---: | --- |
-| Prefill, 4,096-token prompt (warm steady) | **4,513 tok/s** in 0.907 s | 6,000 tok/s | 75.2% of target, not reached |
-| Decode, code prompt, 256 tokens, T=0 | **392.5 tok/s median / 396.1 tok/s peak** | 500 tok/s | 78.5% median / 79.2% peak, not reached |
-| Speculation efficiency | E[tau] 9.44 (765 tokens / 81 windows) | - | mean accepted window length |
+| Prefill, 4,096-token prompt (warm steady) | **4,895 tok/s** in 0.836 s | 6,000 tok/s | 81.6% of target, not reached |
+| Decode, code prompt, 256 tokens, T=0 | **403.8 tok/s median / 422.1 tok/s peak** | 500 tok/s | 80.8% median / 84.4% peak, not reached |
+| Speculation efficiency | E[tau] 9.68 (765 tokens / 79 windows) | - | mean accepted window length |
 | Decode TTFT | 121 ms | - | first token after prompt prefill |
-| Previous decode result (no PLE keeper) | 383.8 tok/s median / 388.5 tok/s peak | 500 tok/s | E[tau] 9.33 (765 / 82) |
+| Earlier best decode (no PLE keeper) | 383.8 tok/s median / 388.5 tok/s peak | 500 tok/s | E[tau] 9.33 (765 / 82) |
 
 The targets of 6,000 tok/s prefill and 500 tok/s decode on this 2x V100-16GB
 rig are **not yet reached**. See "Remaining gap and future targets" below.
@@ -26,7 +26,7 @@ rig are **not yet reached**. See "Remaining gap and future targets" below.
 | GPU clocks | SM 1380 MHz (max), HBM 877.5 MHz stock; never overclocked |
 | Power / ECC | 200 W cap per GPU, ECC on, retired pages 0/0, guard and deadman armed |
 | Cooling | 85% PWM chassis fans through Fintek F71889A; V100 cards are passive |
-| Undervolt | UnderVolta RAM-only VFE curve offset +200 (GPU0) / +300 (GPU1) |
+| Undervolt | UnderVolta RAM-only VFE per-card offsets GPU0 +200 / GPU1 +100; 300 s soak at these offsets passed |
 | Driver / CUDA | NVIDIA 580.196.07 / CUDA 12.9, sm_70 target |
 | Build | `build-qwen4/vx` from the `bee-qwen4` preset, compiled on the rig |
 
@@ -59,7 +59,7 @@ export VX_AUTO_VRAM_PLAN=0
 export VX_ASSETS_DIR=/path/to/BeeFast/assets
 ```
 
-## Prefill: 4,513 tok/s at 4K
+## Prefill: 4,895 tok/s at 4K (latest) and 4,513 tok/s baseline
 
 ### Command
 
@@ -108,7 +108,7 @@ time 0.000 s; 0 failures. All four runs produced the same next token (23683),
 which is a basic correctness check. The published figure uses the warm steady
 runs 3-4, not the cold run.
 
-## Decode: 392.5 median / 396.1 peak tok/s
+## Decode: 403.8 median / 422.1 peak tok/s (latest) and 392.5 / 396.1 baseline
 
 ### Command
 
@@ -182,8 +182,8 @@ from the server research notes, not re-run for this snapshot.
 
 | Goal | Current | Needed | Ideas / status |
 | --- | ---: | ---: | --- |
-| Prefill 4K | 4,513 tok/s (0.907 s) | 6,000 tok/s (0.683 s) | Cut about 0.224 s from the 0.900 s layer span. GDN (0.576 s) and QSA (0.324 s) dominate; more Volta FA2/GDN overlap, fewer MoE sync waits, and further GDN chunk tuning are candidates. Not done. |
-| Decode | 392.5 median / 396.1 peak tok/s | 500 tok/s | With E[tau] around 9.4, 500 tok/s needs about 19 ms per window instead of 24 ms. Verify (22.6 ms) is the main target, plus higher acceptance or cheaper draft overhead. Not done. |
+| Prefill 4K | 4,895 tok/s (0.836 s) | 6,000 tok/s (0.683 s) | Cut about 0.153 s from 0.836 s. Sparse FA2 ~131 ms, P2P all-gather/RS ~195 ms, GDN 0.520 s total. A dense-all QSA path (`VX_PF_DENSE_ALL=1`) is built and being tested. Not done. |
+| Decode | 403.8 median / 422.1 peak tok/s | 500 tok/s | With E[tau] around 9.7, 500 tok/s needs about 19.4 ms per window instead of 24.3 ms. Verify ~22.6 ms + draft ~1.5 ms; main shares MoE ~10 ms, GDN ~5.3 ms, QSA ~4.3 ms, inject+HC ~3.3 ms. Not done. |
 | TTFT | 121 ms | Lower | Draft prep and verify pipeline warm-up; not optimized yet. |
 | Wider evaluation | 1 prompt, 3 reps | More prompts/kinds | Add structured, prose, and multi-context runs and report variance. Not done. |
 | Quality | Greedy sanity check | KL / task evaluation | Only output consistency and upstream kernel checks were used here; no full KL or benchmark-suite quality evaluation was run for this snapshot. |
@@ -197,7 +197,15 @@ from the server research notes, not re-run for this snapshot.
   host page-in of the model and PLE shard.
 - PLE is resident in host page cache, not VRAM; decode depends on host
   memory bandwidth and PLE residency.
-- Results depend on the +200/+300 VFE undervolt and 200 W cap. Stock voltage
+- Results depend on the per-card +200/+100 VFE undervolt and 200 W cap. Stock voltage
   or different thermal conditions may change clocks and throughput.
 - The model and DFlash2 drafter are external files not shipped in this
   repository; exact GGUF/drafter revisions matter.
+
+
+## Latest improvements (2026-12-29, after the baseline snapshot)
+
+- **Prefill 4,895 tok/s (0.836 s, 4K):** FP16 P2P attention reduce-scatter wire (was still FP32 while FFN was FP16) saved ~47 ms; HC/glue FP16 norm + in-place half normed/mw path saved ~30 ms. Next token remained `23683`.
+- **Decode 403.8 median / 422.1 peak tok/s:** PLE keeper resident (11.52 GB table, 100% locked), plus direct-expert R=16 grid cap 48->64. E[tau] 9.68 (765/79), TTFT 121 ms, verify 22.57 ms avg. Earlier no-keeper best was 383.8 / 388.5.
+- **Corrections/negatives:** GPU1 failed a 300 s soak at the old +300 undervolt (Xid 172 LRF SRAM error); GPU0 stayed +200 and both cards passed a fresh 300 s soak at GPU0 +200 / GPU1 +100. DFlash2 tree=1, forced full proposals, FP16+CPU_REDUCE=0 host wire, and host LL8 all regressed/hung.
+- **In progress:** `VX_PF_DENSE_ALL=1` replaces QSA sparse selection for 4K with the dense causal Volta FA2 kernel to test whether full-dense attention cuts the ~131 ms sparse FA2 phase.

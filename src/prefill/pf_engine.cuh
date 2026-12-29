@@ -1640,9 +1640,10 @@ struct Prefiller::Impl {
                  float* wire_out, float* fp32_loc_out) {
     const bool fast_glue = !pf_repro_or_exact() && ((D.H & 3) == 0);
     const bool want_xhi = fast_glue && !eff_hilo();
+    const bool use_f16_io = want_xhi && can_hc_f16_io(h, n_loc);
     release_pa_ext_ws();
     if (fast_glue) {
-      pf_hc_norm_f16_fused(I.cfg.device, hdr, hy_loc, h.norm, D, n_loc, normed, want_xhi, cs);
+      pf_hc_norm_f16_fused(I.cfg.device, hdr, hy_loc, h.norm, D, n_loc, normed, want_xhi, cs, use_f16_io);
     } else {
       hc_norm_kernel<<<dim3(D.HC, n_loc), 256, 0, cs>>>(hdr, hy_loc, h.norm, D, normed);
       VX_CK(cudaGetLastError());
@@ -1659,8 +1660,21 @@ struct Prefiller::Impl {
     const bool up_cublas = w_cublas_dense_ok(h.up);
     prep_dense(t320, h.down.nrows, h.down.nrows, n_loc, PA,
                static_cast<size_t>(h.up.nrows) * static_cast<size_t>(h.up.ncols), up_native, up_cublas);
-    gemm(h.up, PA, n_loc, mw, D.HCH);
-    pf_tpep_hc_mix_sp(mw, normed, D, n_loc, wire_out, fp32_loc_out, eff_hilo(), cs);
+    bool mw_f16 = false;
+    if (use_f16_io && h.up.hc_q8s) {
+      PfGemmArgs a_up = args(h.up, PA);
+      a_up.n_tok = n_loc;
+      a_up.ldy = D.HCH;
+      mw_f16 = pf_hc_up_q8s_f16_out(I.cfg.device, a_up, reinterpret_cast<__half*>(mw), cs);
+      if (!mw_f16) fail("prefill: hc_mix_sp hc_up_q8s_f16_out failed after can_hc_f16_io succeeded");
+    } else {
+      gemm(h.up, PA, n_loc, mw, D.HCH);
+    }
+    if (use_f16_io && mw_f16) {
+      pf_tpep_hc_mix_sp_f16(mw, normed, D, n_loc, wire_out, fp32_loc_out, eff_hilo(), cs);
+    } else {
+      pf_tpep_hc_mix_sp(mw, normed, D, n_loc, wire_out, fp32_loc_out, eff_hilo(), cs);
+    }
   }
 
   // ---- one pass ----------------------------------------------------------------------------------------------------
@@ -2705,12 +2719,12 @@ struct Prefiller::Impl {
       float* attn_y = ybuf;
       uint64_t ar_seq = 0;
       int ar_slot = 0;
-      const bool host_attn_fp16 = tpep && (tpep_view.host_mode != 0) && sp_sub && pf_tpep_fp16_wire_enabled(eff_hilo());
+      const bool attn_wire_fp16 = tpep && sp_sub && pf_tpep_fp16_wire_enabled(eff_hilo()) && !pf_repro_or_exact();
       const bool qsa_kv_only = (w.kind != model::LayerKind::GDN) && R.last_dead_opt && (l == R.NL - 1) && (sb.ffn_n <= 0);
       if (tpep && !qsa_kv_only) {
         ar_seq = ++tpep_seq;
         ar_slot = static_cast<int>(ar_seq & 1ull);
-        attn_y = host_attn_fp16 ? ybuf_ar[ar_slot ^ 1] : ybuf_ar[ar_slot];
+        attn_y = attn_wire_fp16 ? ybuf_ar[ar_slot ^ 1] : ybuf_ar[ar_slot];
       }
       if (w.kind == model::LayerKind::GDN) {
         const bool gdn_in_native = w_native_or_f32_ok(w.qkv) && w_native_or_f32_ok(w.z) &&
@@ -3002,7 +3016,7 @@ struct Prefiller::Impl {
                    w_native_dense_ok(w.o), w_cublas_dense_ok(w.o));
         gemm(w.o, PA, n, attn_y, D.H);
       }
-      if (host_attn_fp16) {
+      if (attn_wire_fp16) {
         pf_tpep_pack_ybuf(attn_y, ybuf_ar[ar_slot], D.H, n, true, cs);
       }
       const bool term_dead_pre = R.last_dead_opt && (l == R.NL - 1);

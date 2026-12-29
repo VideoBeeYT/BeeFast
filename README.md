@@ -16,9 +16,9 @@ general-purpose replacement for upstream yet.
 
 | Workload | BeeFast result | Previous run | Target | Notes |
 | --- | ---: | ---: | ---: | --- |
-| Prefill, 4,096-token prompt | **4,513 tok/s** (0.907 s) | - | 6,000 tok/s | Warm steady runs 3-4: 0.907 s and 0.908 s. About 75% of target. |
-| Decode, code prompt, 256 tokens | **392.5 tok/s median / 396.1 tok/s peak** | 383.8 / 388.5 | 500 tok/s | 3 measured reps, `T=0`, `--no-relax`, DFlash2-B16 drafter, PLE-keeper resident. About 79% of target. |
-| Decode speculation | `E[tau] = 9.44` (765 tokens / 81 windows) | `E[tau] = 9.33` | - | Mean accepted window length. |
+| Prefill, 4,096-token prompt | **4,895 tok/s** (0.836 s) | 4,513 tok/s | 6,000 tok/s | Warm steady runs 2-3: 0.836 s; FP16 attention RS + HC/glue FP16 path. About 82% of target. |
+| Decode, code prompt, 256 tokens | **403.8 tok/s median / 422.1 tok/s peak** | 392.5 / 396.1 | 500 tok/s | 3 measured reps, `T=0`, `--no-relax`, DFlash2-B16 drafter, PLE-keeper resident. About 81% median of target. |
+| Decode speculation | `E[tau] = 9.68` (765 tokens / 79 windows) | `E[tau] = 9.44` | - | Mean accepted window length. |
 | Decode latency | TTFT 121 ms | TTFT 121 ms | - | First token after prefill of the 256-token request. |
 
 Honest status:
@@ -44,7 +44,7 @@ Detailed tables, exact commands, log excerpts, and future targets are in
 | Host RAM | 16 GB total; the 11.52 GB PLE shard is page-cache mapped, not loaded into VRAM |
 | Clocks / power | SM 1380 MHz, HBM 877.5 MHz stock, 200 W cap per card, ECC on |
 | Cooling | 85% PWM chassis fans through a Fintek F71889A controller (V100 cards are passive) |
-| Undervolt | UnderVolta RAM-only VFE curve offset +200 (GPU0) / +300 (GPU1); card-specific |
+| Undervolt | UnderVolta RAM-only VFE curve per-card offsets: GPU0 +200 / GPU1 +100 (GPU1 +300 failed a sustained soak); 300 s soak at +200/+100 passed |
 | Guard | ECC/page-retirement watcher and deadman armed during runs |
 | Model | Swift-Qwen4-35B-A3B, VTQ 1.1 4.0 bpw (17.95 GB core shard + 11.52 GB PLE shard) |
 | Drafter | DFlash2-B16 (KO) with 64K draft vocabulary, block size 16 |
@@ -161,11 +161,16 @@ The PLE keeper is optional; see [`tools/README.md`](tools/README.md).
   The test rig keeps HBM at 877.5 MHz and SM at 1380 MHz.
 - **Keep ECC on.** ECC, retired-page checks, the 200 W cap, and the
   guard/deadman belong on every run. Do not disable them to chase a score.
-- **Undervolt is separate and card-specific.** The +200 / +300 VFE offsets
-  come from UnderVolta and were validated only on this rig's two cards.
-  Undervolting mistakes can cause silent wrong results. Start conservative,
-  verify outputs, run the hard stress test, and back off on any anomaly.
-  See [UnderVolta](https://github.com/VideoBeeYT/UnderVolta).
+- **Undervolt is separate and card-specific.** The reference rig now runs
+  GPU0 +200 / GPU1 +100 VFE offsets from UnderVolta after GPU1 failed a
+  sustained soak at +300. Undervolting mistakes can cause silent wrong
+  results. Start at the uniform +100 floor, verify outputs, run a 300 s hard
+  soak, and back off on any anomaly. See
+  [UnderVolta](https://github.com/VideoBeeYT/UnderVolta).
+- **V100S compatibility (untested).** The build targets Volta `sm_70`, so it
+  is also expected to run on Tesla V100S PCIe 32GB (same GV100 ISA, higher
+  clocks, HBM2e, 250 W TDP). No V100S tuning or validation has been done;
+  clock, power, and PLE placement behavior will differ.
 - **16 GB host RAM is tight.** The PLE keeper locks about 11 GB of host
   memory; do not run it alongside another large memory user. If memory is
   tight, skip the keeper (`--no-mlock` or no keeper) and accept slower

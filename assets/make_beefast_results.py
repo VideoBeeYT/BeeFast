@@ -193,13 +193,13 @@ def main():
     c.rrect_grad(60, 196, 730, 318, (19, 36, 64), (14, 25, 46), outline=BORDER, r=22)
     c.rrect(60, 218, 6, 274, fill=BLUE, r=3, width=1)
     c.text(94, 220, "PREFILL", 17, "bold", BLUE)
-    c.text(94, 246, "4,513", 96, "bold", TEXT)
-    unit_x = 94 + c.text_w("4,513", 96, "bold") + 16
+    c.text(94, 246, "4,895", 96, "bold", TEXT)
+    unit_x = 94 + c.text_w("4,895", 96, "bold") + 16
     c.text(unit_x, 302, "tok/s", 30, "bold", BLUE)
-    c.text(94, 372, "4,096-token prompt in 0.907 s  |  4K context", 18, "regular", MUTED)
+    c.text(94, 372, "4,096-token prompt in 0.836 s  |  4K context", 18, "regular", MUTED)
     c.text(94, 414, "TARGET 6,000 TOK/S", 13, "bold", DIM)
-    c.text(706, 414, "75%", 13, "bold", BLUE, anchor="ra")
-    progress_bar(c, 94, 438, 612, 4513.9 / 6000.0, BLUE)
+    c.text(706, 414, "82%", 13, "bold", BLUE, anchor="ra")
+    progress_bar(c, 94, 438, 612, 4894.9 / 6000.0, BLUE)
     c.text(94, 462, "P2P link  |  dense + sparse Volta FA2  |  cuBLAS grouped VTQ MoE",
            14.5, "regular", MUTED)
 
@@ -207,15 +207,15 @@ def main():
     c.rrect_grad(810, 196, 730, 318, (19, 36, 64), (14, 25, 46), outline=BORDER, r=22)
     c.rrect(810, 218, 6, 274, fill=AMBER, r=3, width=1)
     c.text(844, 220, "DECODE", 17, "bold", AMBER)
-    c.text(844, 246, "392.5", 96, "bold", TEXT)
-    ux = 844 + c.text_w("392.5", 96, "bold") + 16
+    c.text(844, 246, "403.8", 96, "bold", TEXT)
+    ux = 844 + c.text_w("403.8", 96, "bold") + 16
     c.text(ux, 302, "tok/s", 30, "bold", AMBER)
-    c.pill_right(1510, 254, "PEAK 396.1", AMBER, h=32, size=14)
+    c.pill_right(1510, 254, "PEAK 422.1", AMBER, h=32, size=14)
     c.text(844, 372, "Median of 3  |  single stream  |  DFlash2-B16 drafter", 18, "regular", MUTED)
     c.text(844, 414, "TARGET 500 TOK/S", 13, "bold", DIM)
-    c.text(1456, 414, "79%", 13, "bold", AMBER, anchor="ra")
-    progress_bar(c, 844, 438, 612, 392.53 / 500.0, AMBER)
-    c.text(844, 462, "E[tau] 9.44  (765 / 81 tokens)  |  TTFT 121 ms  |  PLE-keeper resident",
+    c.text(1456, 414, "81%", 13, "bold", AMBER, anchor="ra")
+    progress_bar(c, 844, 438, 612, 403.76 / 500.0, AMBER)
+    c.text(844, 462, "E[tau] 9.68  (765 / 79 tokens)  |  TTFT 121 ms  |  PLE-keeper resident",
            14.5, "regular", MUTED)
 
     # ---------------- stack cards ----------------
@@ -236,7 +236,7 @@ def main():
             "2x Tesla V100-PCIE-16GB (sm_70)",
             "SM 1380 MHz  |  HBM 877 MHz",
             "200 W cap  |  ECC on  |  guard",
-            "UnderVolta VFE +200 / +300",
+            "UnderVolta VFE +200 / +100",
         ]),
     ]
     for x, title, col, icon, lines in cards:

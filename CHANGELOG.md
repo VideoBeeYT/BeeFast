@@ -31,8 +31,8 @@ targeting Qwen4-35B-A3B VTQ 1.1 4.0 bpw inference on 2x Tesla V100-PCIE-16GB
 
 ### Latest measured results (one 2x V100-16GB rig)
 
-- **Prefill (4,096-token prompt, warm steady):** 4,895 tok/s in 0.836 s
-  (target 6,000 tok/s; not yet reached, about 82% of target).
+- **Prefill (4,096-token prompt, warm steady):** 5,757 tok/s in 0.711 s
+  (target 6,000 tok/s; not yet reached, about 96% of target).
 - **Decode (code prompt, 256 tokens, T=0):** 403.8 tok/s median / 422.1 tok/s
   peak (target 500 tok/s; not yet reached, about 81% median of target).
 - **Speculation / latency:** E[tau] 9.68 (765 tokens / 79 windows), TTFT

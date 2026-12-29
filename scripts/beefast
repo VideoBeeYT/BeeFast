@@ -1028,6 +1028,7 @@ def env_for_serve(cfg, drafter, vocab, use_drafter):
                 "VX_TP_P2P_SKIP_PRECHECK", "VX_PF_TIMES", "VX_TP_HOST_CPU_REDUCE",
                 "VX_PF_DENSE_ALL", "VX_PF_HI", "VX_PF_HILO"):
         env.pop(key, None)
+    env["VX_PF_DENSE_ALL"] = "1"
     add_drafter_env(env, cfg, drafter, vocab, use_drafter)
     return env
 
@@ -1050,7 +1051,7 @@ def env_for_decode(cfg, drafter, vocab, use_drafter):
     return env
 
 
-def env_for_prefill(cfg, dense_all=False):
+def env_for_prefill(cfg, dense_all=True):
     env = common_env(cfg)
     env.update({
         "VX_PF_MOE_ZEROSYNC": "0",
@@ -1899,11 +1900,12 @@ def run_bench_prefill(cfg, args, prefill_log):
            "--kv", "f16", "--max-requests", "1", "--max-context", "4097",
            "--opt-in", "pf_hi", "--prompts", str(prompt), "--bench", str(reps),
            "--stage-link", "p2p"]
-    env = env_for_prefill(cfg, dense_all=bool(args.dense_all))
+    dense_all = not bool(getattr(args, "no_dense_all", False))
+    env = env_for_prefill(cfg, dense_all=dense_all)
     out("")
     out("== BeeFast prefill benchmark ==")
     out("Prompt: 4096 tokens (%s) | bench runs: %d | dense-all: %s" %
-        (prompt.name, reps, "on" if args.dense_all else "off"))
+        (prompt.name, reps, "on" if dense_all else "off"))
     display_cmd(cmd, env)
     if dry_run_enabled(args):
         out("[dry-run] prefill benchmark not started.")
@@ -2599,7 +2601,8 @@ def build_parser():
     sp.add_argument("--ctx", type=int, default=None, help="decode context size (default: config BEEFAST_CTX)")
     sp.add_argument("--no-keeper", action="store_true", help="do not start/use the PLE keeper")
     sp.add_argument("--no-drafter", action="store_true", help="decode without the DFlash2 drafter")
-    sp.add_argument("--dense-all", action="store_true", help="prefill: add VX_PF_DENSE_ALL=1 (experimental)")
+    sp.add_argument("--dense-all", action="store_true", help="prefill: dense-all attention (default; kept for compatibility)")
+    sp.add_argument("--no-dense-all", action="store_true", help="prefill: use QSA top-k sparse attention instead of dense-all")
     sp.add_argument("--dry-run", action="store_true", help="print environment and commands only")
     sp.set_defaults(func=cmd_bench)
 

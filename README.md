@@ -11,7 +11,7 @@
 
 | Workload | BeeFast result | Target | Status |
 | --- | ---: | ---: | --- |
-| Prefill, 4,096-token prompt (warm steady) | **4,895 tok/s** (0.836 s) | 6,000 tok/s | 82% of target, not reached |
+| Prefill, 4,096-token prompt (warm steady) | **5,757 tok/s** (0.711 s) | 6,000 tok/s | 96% of target, not reached |
 | Decode, code prompt, 256 tokens, greedy T=0 | **403.8 tok/s median / 422.1 tok/s peak** | 500 tok/s | ~81% / 84% of target, not reached |
 | Decode speculation | **E[tau] 9.68** (765 tokens / 79 windows) | - | mean accepted window length |
 | Decode TTFT | **121 ms** | - | first token after prompt prefill |

@@ -8,7 +8,7 @@ with cards, host, drivers, cooling, ambient, model revisions and flags.
 
 | Metric | Result | Target | Status |
 | --- | ---: | ---: | --- |
-| Prefill, 4,096-token prompt (warm steady) | **4,895 tok/s** in 0.836 s | 6,000 tok/s | 82% of target, **not reached** |
+| Prefill, 4,096-token prompt (warm steady) | **5,757 tok/s** in 0.711 s | 6,000 tok/s | 96% of target, **not reached** |
 | Decode, code prompt, 256 tokens, greedy T=0 | **403.8 tok/s median / 422.1 tok/s peak** | 500 tok/s | 81% median / 84% peak, **not reached** |
 | Speculation efficiency | E[tau] 9.68 (765 tokens / 79 windows) | - | mean accepted window length |
 | Decode TTFT | 121 ms | - | first token after prompt prefill |
@@ -69,7 +69,7 @@ export VX_ASSETS_DIR=/path/to/BeeFast/assets
 - **Prefill:** 4,096-token prompt (`benchmarks/prompts/qwen4_35b/ctx_4k.tok`,
   md5 `3149c92809b6f127dc362c74a9a85117`), `--bench 4`. Run 1 is a cold
   page-in and run 2 is warm-up; the published figure uses warm steady runs 3-4
-  (0.836 s equivalent at the latest run; earlier 4,513 tok/s baseline).
+  (0.711 s equivalent at the latest run; earlier 4,513 tok/s baseline).
 - **Decode:** single-stream code prompt
   `benchmarks/prompts/qwen4_35b/sparkdash/code_c1.json`
   (`sd_code_binary_search`, 256 generated tokens), `--each-item --n 1
@@ -80,7 +80,7 @@ export VX_ASSETS_DIR=/path/to/BeeFast/assets
   unsets drafter env vars. `VX_TP_HOST_FP16=0` and `--no-relax` are used in
   both. Targets are not claimed as reached.
 
-## Prefill: 4,895 tok/s at 4K (0.836 s)
+## Prefill: 5,757 tok/s at 4K (0.711 s)
 
 Command (equivalent direct invocation; unset any inherited drafter variables):
 
@@ -107,7 +107,7 @@ unset VX_DRAFTER VX_DFLASH2_MODEL VX_DFLASH2_VOCAB VX_DFLASH2_BLOCK 2>/dev/null 
   --bench 4 --stage-link p2p
 ```
 
-Latest run: **4,895 tok/s** (0.836 s for 4,096 tokens) with FP16 attention
+Latest run: **5,757 tok/s** (0.711 s for 4,096 tokens) with FP16 attention
 reduce-scatter wire, HC/glue FP16 norm, and the other BeeFast defaults.
 
 Earlier baseline runs (same prompt/protocol, before latest prefill changes):
@@ -177,7 +177,7 @@ snapshot.
 
 | Goal | Current | Needed | Ideas / status |
 | --- | ---: | ---: | --- |
-| Prefill 4K | 4,895 tok/s (0.836 s) | 6,000 tok/s (0.683 s) | Cut ~0.153 s. Sparse FA2 ~131 ms, P2P all-gather/RS ~195 ms, GDN ~0.52 s. `VX_PF_DENSE_ALL=1` dense-all QSA path exists/builds and is being tested; not done |
+| Prefill 4K | 5,757 tok/s (0.711 s) | 6,000 tok/s (0.683 s) | Dense-all QSA (10 dense FA2 calls, 25.6 ms) cut QSA 0.306 -> 0.180 s and saved ~125 ms; remaining: P2P all-gather/RS ~195 ms, GDN ~0.52 s, plus ~28 ms to target. Next: int8 wire or GDN tuning. Not done |
 | Decode | 403.8 median / 422.1 peak | 500 tok/s | At E[tau] ~9.7, 500 tok/s needs ~19.4 ms/window vs ~24.3 ms; verify dominates (MoE ~10 ms, GDN ~5.3 ms, QSA ~4.3 ms, draft ~1.5 ms) |
 | TTFT | 121 ms | Lower | Draft prep and verify pipeline warm-up; not optimized yet |
 | Wider evaluation | 1 prompt, 3 reps | More prompts/kinds | Structured, prose, multi-context runs not done |

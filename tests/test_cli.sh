@@ -335,7 +335,7 @@ check_contains "prefill dry-run sets VX_TP_P2P_SKIP_PRECHECK=1" "$OUT" "VX_TP_P2
 check_contains "prefill dry-run sets VX_TP_HOST_CPU_REDUCE=0" "$OUT" "VX_TP_HOST_CPU_REDUCE=0"
 check_contains "prefill dry-run sets VX_PF_TIMES=1" "$OUT" "VX_PF_TIMES=1"
 check_contains "prefill dry-run sets VX_CPU_ISA=scalar" "$OUT" "VX_CPU_ISA=scalar"
-check_not_contains "prefill dry-run has no dense-all by default" "$OUT" "VX_PF_DENSE_ALL=1"
+check_contains "prefill dry-run enables dense-all by default" "$OUT" "VX_PF_DENSE_ALL=1"
 
 set +e
 cli_fake bench prefill --dry-run --dense-all --reps 3 >"$OUT" 2>&1

@@ -2920,6 +2920,11 @@ struct Prefiller::Impl {
         }
         Dims D_qsa = D;
         if (sb.far && far_ix_blocks > 0 && far_ix_blocks < D.ix_top_blocks) D_qsa.ix_top_blocks = far_ix_blocks;
+        static const bool dense_all_env = [] {
+          const char* s = std::getenv("VX_PF_DENSE_ALL");
+          return (s && *s) ? std::atoi(s) != 0 : false;
+        }();
+        const bool dense_all = dense_all_env && !pf_repro_or_exact() && D.hd == kPfAttnHd && attn_tc_ok && cfg.attn_tc;
         for (size_t bi = 0; bi < R.selb.size(); ++bi) {
           const SelBlock& bk = R.selb[bi];
           if (bk.r0 < sb.r0 || bk.r0 >= sb.r0 + n) continue;  // the indexer blocks of this sub-chunk
@@ -2928,13 +2933,13 @@ struct Prefiller::Impl {
           const exec::Row* rb = R.drows_d + bk.r0;
           // Ampere v4: Merge contiguous dense causal SelBlocks of the same request into ONE full-SM FA2 launch
           // and skip all redundant launch_qsa_select calls (FA2 dense causal does not read sel / n_sel!).
-          if (bk.nb <= D_qsa.ix_top_blocks && D.hd == kPfAttnHd && attn_tc_ok && cfg.attn_tc && !pf_repro_or_exact()) {
+          if ((bk.nb <= D_qsa.ix_top_blocks || dense_all) && D.hd == kPfAttnHd && attn_tc_ok && cfg.attn_tc && !pf_repro_or_exact()) {
             int merged_n = bk.n;
             size_t bi_end = bi;
             while (bi_end + 1 < R.selb.size()) {
               const SelBlock& nxt = R.selb[bi_end + 1];
               if (nxt.r0 < sb.r0 || nxt.r0 >= sb.r0 + n) break;
-              if (nxt.nb > D_qsa.ix_top_blocks || nxt.req != bk.req || nxt.r0 != bk.r0 + merged_n) break;
+              if ((!dense_all && nxt.nb > D_qsa.ix_top_blocks) || nxt.req != bk.req || nxt.r0 != bk.r0 + merged_n) break;
               merged_n += nxt.n;
               ++bi_end;
             }

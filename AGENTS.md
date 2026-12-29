@@ -69,7 +69,7 @@ beefast serve                     # or: beefast bench all
   500 tok/s are NOT reached), never invent benchmark numbers, and always state
   the rig/conditions when quoting results. Keep numbers consistent across
   `README.md`, `docs/RESULTS.md` and `assets/make_beefast_results.py`:
-  prefill 4,895 tok/s (0.836 s 4K warm), decode 403.8 median / 422.1 peak
+  prefill 5,757 tok/s (0.711 s 4K warm), decode 403.8 median / 422.1 peak
   tok/s, E[tau] 9.68, TTFT 121 ms, GPU0 +200 / GPU1 +100, V100S untested.
 - All authored markdown links/images must resolve relatively. No "COMING SOON"
   text. No false V100S performance claims.
@@ -159,7 +159,7 @@ export VX_MMAP_PREFETCH=0
 
 Or simply: `beefast bench decode` / `beefast bench all`.
 
-Prefill (current headline 4,895 tok/s, 0.836 s for 4,096 tokens, warm steady):
+Prefill (current headline 5,757 tok/s, 0.711 s for 4,096 tokens, warm steady):
 unset `VX_DRAFTER VX_DFLASH2_*` and run:
 
 ```bash
@@ -186,7 +186,7 @@ switch flags (`--stage-link host` decode vs `p2p` prefill, `VX_TP_HOST_FP16=0`,
 
 ## Target status
 
-- Prefill target 6,000 tok/s (4K): **not reached** (4,895 tok/s, 82%).
+- Prefill target 6,000 tok/s (4K): **not reached** (5,757 tok/s, 82%).
 - Decode target 500 tok/s: **not reached** (403.8 median / 422.1 peak, ~81%).
 - Results are for one rig/card pair only; V100S is untested; see
   `docs/RESULTS.md` and `docs/BUILD.md` before changing anything.

@@ -13,6 +13,9 @@ All notable changes to BeeFast are documented here.
   same offsets; GPU1 +300 remains banned.
 - **License:** remove the Anthropic/Claude-specific restriction and exception;
   both repos now use plain MIT terms.
+- **Docs for AI agents:** `AGENTS.md` is now a user-facing AI-agent
+  installation, setup and troubleshooting playbook (linked prominently in
+  `README.md`); contributor/maintainer notes moved to `docs/MAINTAINERS.md`.
 
 ## 0.1.0 - 2026-12-29
 

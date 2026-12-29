@@ -4,6 +4,8 @@
 
 **Support this project:** Please click **Star** and **Watch** on this repository so it ranks higher on GitHub and gets recommended to more people. That's the least you can do to support my work!
 
+**Using an AI coding agent?** Hand it [AGENTS.md](AGENTS.md) - a step-by-step installation, setup, configuration and troubleshooting playbook written for AI assistants (similar to UnderVolta's agent guide).
+
 ![BeeFast results on 2x Tesla V100-16GB](assets/beefast-results.png)
 
 **Status: under active development.** These are current numbers from one
@@ -127,7 +129,8 @@ optimizations for the Qwen4 VTQ path:
 | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Common errors: CUDA, model files, OOM, ports, V100S, ECC/undervolt |
 | [docs/CLI_AND_ENV.md](docs/CLI_AND_ENV.md) | Upstream CLI and environment variable reference |
 | [docs/PRECISION_MODES.md](docs/PRECISION_MODES.md) | Upstream precision and VRAM planning notes |
-| [AGENTS.md](AGENTS.md) | Contributor/agent notes: layout, tests, commands, safety |
+| [AGENTS.md](AGENTS.md) | AI-agent installation and troubleshooting playbook (give this to your AI agent) |
+| [docs/MAINTAINERS.md](docs/MAINTAINERS.md) | Maintainer/contributor notes: layout, build/test commands, safety, internals |
 | [assets/architecture.png](assets/architecture.png) | Visual overview of quickstart and engine pieces |
 
 ## Credits and license

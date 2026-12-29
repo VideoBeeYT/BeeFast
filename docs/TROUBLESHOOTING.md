@@ -66,5 +66,5 @@ for the exact flags in your installed version.
 
 - Run `beefast doctor` and capture its output.
 - Include `nvidia-smi -q -d CLOCK,POWER,ECC,PAGE_RETIREMENT`, GPU model, driver/CUDA versions, exact command, and logs (`beefast` logs or `/var/log`/terminal output).
-- Check `docs/BUILD.md`, `docs/RESULTS.md`, `docs/CLI_AND_ENV.md`, and `AGENTS.md`.
+- Check `docs/BUILD.md`, `docs/RESULTS.md`, `docs/CLI_AND_ENV.md`, `AGENTS.md` (AI-agent installation/troubleshooting playbook), and `docs/MAINTAINERS.md` (contributor notes).
 - This is experimental software provided as-is; validate outputs and check GPU health before trusting long runs. See `README.md` for safety and license notes.

@@ -60,7 +60,7 @@ beefast serve                     # or: beefast bench all
 - `docs/QUICKSTART.md`, `docs/BUILD.md`, `docs/RESULTS.md`,
   `docs/TROUBLESHOOTING.md` - BeeFast docs.
 - `docs/CLI_AND_ENV.md`, `docs/PRECISION_MODES.md` - upstream reference docs.
-- `README.md`, `AGENTS.md` (user-facing AI-agent playbook), `docs/MAINTAINERS.md` (this file), `LICENSE`, `NOTICE.md`, `THIRD_PARTY_NOTICES.md`.
+- `README.md`, `AGENTS.md` (user-facing AI-agent playbook), `docs/MAINTAINERS.md` (this file), `VERSION`, `CHANGELOG.md`, `docs/VERSIONS.md`, `LICENSE`, `NOTICE.md`, `THIRD_PARTY_NOTICES.md`.
 
 ## Golden rules
 
@@ -71,12 +71,17 @@ beefast serve                     # or: beefast bench all
   unnecessarily; upstream UTF-8 strings/test data are intentional.
 - Preserve upstream MIT notices. BeeFast additions are also under the MIT
   License in `LICENSE` (see `NOTICE.md` for attribution).
-- Never claim targets are reached (prefill target 6,000 tok/s, decode target
-  500 tok/s are NOT reached), never invent benchmark numbers, and always state
-  the rig/conditions when quoting results. Keep numbers consistent across
-  `README.md`, `docs/RESULTS.md` and `assets/make_beefast_results.py`:
-  prefill 5,907 tok/s (0.693 s 4K warm), decode 403.8 median / 422.1 peak
-  tok/s, E[tau] 9.68, TTFT 121 ms, GPU0 +200 / GPU1 +200, V100S untested.
+- Never claim unreached targets are reached (6,000 tok/s prefill milestone IS
+  reached; stretch targets 6,500 prefill / 500 decode / 1M context are NOT
+  reached yet), never invent benchmark numbers, and always state the
+  rig/conditions when quoting results. Keep numbers consistent across
+  `README.md`, `docs/RESULTS.md`, `docs/VERSIONS.md` and
+  `assets/make_beefast_results.py`: prefill 6,055 tok/s (0.676 s 4K warm),
+  decode 403.8 median / 422.1 peak tok/s, E[tau] 9.68, TTFT 121 ms,
+  GPU0 +200 / GPU1 +200, V100S untested.
+- Versioning: bump `VERSION`, update `scripts/beefast` fallback if needed,
+  add a dated `CHANGELOG.md` section and a `docs/VERSIONS.md` row, then tag
+  `vX.Y.Z` and publish a GitHub Release.
 - All authored markdown links/images must resolve relatively. No "COMING SOON"
   text. No false V100S performance claims.
 - Do not run GPU commands or benchmarks from documentation-only tasks.
@@ -166,7 +171,7 @@ export VX_MMAP_PREFETCH=0
 
 Or simply: `beefast bench decode` / `beefast bench all`.
 
-Prefill (current headline 5,907 tok/s, 0.693 s for 4,096 tokens, warm steady):
+Prefill (current headline 6,055 tok/s, 0.676 s for 4,096 tokens, warm steady):
 set `VX_PF_DENSE_ALL=1` for direct invocation, unset `VX_DRAFTER VX_DFLASH2_*`,
 and run:
 
@@ -195,8 +200,8 @@ switch flags (`--stage-link host` decode vs `p2p` prefill, `VX_TP_HOST_FP16=0`,
 
 ## Target status
 
-- Prefill target 6,000 tok/s (4K): **not reached** (5,907 tok/s, 98%).
-- Prefill notes: Volta WY2 GDN wired into `pf_launch_gdn_gch_tpep` (default on, `VX_PF_GDN_WY2=0` off) gave 5,757 -> 5,907 tok/s; int8 P2P wire (`VX_PF_WIRE_I8=1`) was slower (5,210) and stays off; WY CH=64 was 5,866, keep CH=32.
+- Prefill 6,000 tok/s milestone: **reached** (6,055 tok/s, 0.676 s); next stretch target 6,500 tok/s is **not reached** (93%).
+- Prefill notes: P1 direct FP16 attention output, P2 fused VTQ gate+up+SiLU, P3 RS+inject + HC norm fusion (default on; `VX_PF_ATTN_F16_OUT=0` / `VX_PF_MOE_GU_FUSED=0` / `VX_PF_FUSE_RS_NORM=0` disable), plus WY2 GDN gave 5,757 -> 5,907 -> 6,055 tok/s. Experimental P4 AG overlap / P5 2-head FA2 / P6 FFN overlap were slower and are not shipped. int8 P2P wire (`VX_PF_WIRE_I8=1`) was slower (5,210) and stays off; WY CH=64 was 5,866, keep CH=32.
 - Decode target 500 tok/s: **not reached** (403.8 median / 422.1 peak, ~81%).
 - Results are for one rig/card pair only; V100S is untested; see
   `docs/RESULTS.md` and `docs/BUILD.md` before changing anything.

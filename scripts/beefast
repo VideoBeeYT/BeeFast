@@ -36,7 +36,17 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-CLI_VERSION = "0.1.0"
+def _cli_version():
+    try:
+        v = (Path(__file__).resolve().parents[1] / "VERSION").read_text(encoding="utf-8").strip()
+        if v:
+            return v
+    except Exception:
+        pass
+    return "0.3.0"
+
+
+CLI_VERSION = _cli_version()
 
 MODEL_SHARD1_DEFAULT = "Swift-Qwen4-35B-A3B-VTQ-4.0bpw-00001-of-00002.gguf"
 MODEL_SHARD2_DEFAULT = "Swift-Qwen4-35B-A3B-VTQ-4.0bpw-00002-of-00002.gguf"

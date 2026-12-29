@@ -147,7 +147,8 @@ beefast bench all
 
 or separately `beefast bench prefill` / `beefast bench decode`. Benchmarks use
 the tuned 4,096-token prefill prompt and 256-token code decode prompt. Current
-headline on the reference rig: **5,907 tok/s prefill** (0.693 s warm 4K) and
+headline on the reference rig: **6,055 tok/s prefill** (0.676 s warm 4K; the
+6,000 tok/s milestone is reached) and
 **403.8 tok/s median / 422.1 tok/s peak decode** (E[tau] 9.68, TTFT 121 ms);
 targets are not yet reached. Do not present these as guaranteed numbers on
 another machine. Decode headline benefits from the PLE keeper being resident;
@@ -204,6 +205,8 @@ run `beefast keeper status` first.
 - `docs/BUILD.md` - manual build, presets, environment and PLE keeper details.
 - `docs/TROUBLESHOOTING.md` - common errors and fixes.
 - `docs/RESULTS.md` - measured results, exact commands, methodology and gaps.
+- `docs/VERSIONS.md` - versioned progress tracker, release links and roadmap status.
+- `VERSION` - current BeeFast version (also printed by `beefast --version`).
 - `docs/MAINTAINERS.md` - contributor/maintainer notes (not needed for
   installation).
 - `benchmarks/` - prompt sets used by `beefast bench`.

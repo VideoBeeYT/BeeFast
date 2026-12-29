@@ -193,14 +193,14 @@ def main():
     c.rrect_grad(60, 196, 730, 318, (19, 36, 64), (14, 25, 46), outline=BORDER, r=22)
     c.rrect(60, 218, 6, 274, fill=BLUE, r=3, width=1)
     c.text(94, 220, "PREFILL", 17, "bold", BLUE)
-    c.text(94, 246, "5,907", 96, "bold", TEXT)
-    unit_x = 94 + c.text_w("5,907", 96, "bold") + 16
+    c.text(94, 246, "6,055", 96, "bold", TEXT)
+    unit_x = 94 + c.text_w("6,055", 96, "bold") + 16
     c.text(unit_x, 302, "tok/s", 30, "bold", BLUE)
-    c.text(94, 372, "4,096-token prompt in 0.693 s  |  4K context", 18, "regular", MUTED)
-    c.text(94, 414, "TARGET 6,000 TOK/S", 13, "bold", DIM)
-    c.text(706, 414, "96%", 13, "bold", BLUE, anchor="ra")
-    progress_bar(c, 94, 438, 612, 5907.0 / 6000.0, BLUE)
-    c.text(94, 462, "P2P link  |  dense + sparse Volta FA2  |  cuBLAS grouped VTQ MoE",
+    c.text(94, 372, "4,096-token prompt in 0.676 s  |  4K context", 18, "regular", MUTED)
+    c.text(94, 414, "NEXT TARGET 6,500 TOK/S", 13, "bold", DIM)
+    c.text(706, 414, "93%", 13, "bold", BLUE, anchor="ra")
+    progress_bar(c, 94, 438, 612, 6055.0 / 6500.0, BLUE)
+    c.text(94, 462, "P1-P3 prefill  |  WY2 GDN  |  dense-all Volta FA2  |  cuBLAS MoE",
            14.5, "regular", MUTED)
 
     # decode card
@@ -229,8 +229,8 @@ def main():
         (568, "THE KERNELS", GREEN, icon_stack, [
             "VTQ QP arena + direct decode",
             "Fused hc3 VTQ  |  GDN/QSA fuse",
-            "Volta FA2 dense + sparse",
-            "cuBLAS MoE  |  P2P prefill",
+            "P1-P3 prefill  |  WY2 GDN",
+            "Volta FA2  |  cuBLAS MoE  |  P2P",
         ]),
         (1076, "THE RIG", PURPLE, icon_wave, [
             "2x Tesla V100-PCIE-16GB (sm_70)",
@@ -270,7 +270,7 @@ def main():
     # ---------------- footer ----------------
     c.line(60, 932, 1540, 932, BORDER, 1.4)
     c.text(60, 948, "BeeFast  |  github.com/VideoBeeYT", 14.5, "regular", MUTED)
-    c.text(1540, 948, "Warm steady-state runs on the UnderVolta test rig.  Targets: 500 decode / 6,000 prefill.",
+    c.text(1540, 948, "Warm runs on the UnderVolta test rig.  Next: 6,500 prefill / 500 decode  (6,000 milestone reached).",
            14.5, "semibold", GOLD, anchor="ra")
 
     out = c.save()

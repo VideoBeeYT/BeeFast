@@ -8,14 +8,18 @@
 
 ![BeeFast results on 2x Tesla V100-16GB](assets/beefast-results.png)
 
+**Current version: [v0.3.0](https://github.com/VideoBeeYT/BeeFast/releases/tag/v0.3.0)** - see [version history and progress](docs/VERSIONS.md) and [Releases](https://github.com/VideoBeeYT/BeeFast/releases).
+
 **Status: under active development.** These are current numbers from one
-2x V100-PCIE-16GB test rig, not guarantees; targets are **not yet reached**.
+2x V100-PCIE-16GB test rig, not guarantees. The **6,000 tok/s prefill milestone
+is reached**; the next stretch targets (6,500 tok/s prefill, 500 tok/s decode,
+1M context) are **not yet reached**.
 
 ## Current headline results
 
 | Workload | BeeFast result | Target | Status |
 | --- | ---: | ---: | --- |
-| Prefill, 4,096-token prompt (warm steady) | **5,907 tok/s** (0.693 s) | 6,000 tok/s | 98% of target, not reached |
+| Prefill, 4,096-token prompt (warm steady) | **6,055 tok/s** (0.676 s) | 6,500 tok/s | **6,000 milestone reached**; 93% of next stretch target |
 | Context | **256K tokens** (`--ctx 262144`) | 1M model max | F16 KV (~4.4 GB budget) fits on 2x V100-16GB; verified `max_context=262144` serving |
 | Decode, code prompt, 256 tokens, greedy T=0 | **403.8 tok/s median / 422.1 tok/s peak** | 500 tok/s | ~81% / 84% of target, not reached |
 | Decode speculation | **E[tau] 9.68** (765 tokens / 79 windows) | - | mean accepted window length |
@@ -90,8 +94,9 @@ optimizations for the Qwen4 VTQ path:
 - **Faster VTQ decode:** QP arena + Volta direct decode bridge, fused hc3
   expert path, GDN norm fusion, QSA all-fuse, DFlash2-B16 speculative decode.
 - **256K context by default.** `beefast serve` starts with `--ctx 262144` and F16 KV; the 4096-token prefill/decode benchmarks remain the speed reference. Override with `--ctx` (256..1048576).
-- **Faster prefill:** Volta FA2 dense + sparse attention, cuBLAS grouped MoE,
-  TP-EP 2 with P2P stage link and `--opt-in pf_hi`.
+- **Faster prefill (6,000+ tok/s):** P1 direct FP16 attention output, P2 fused
+  VTQ gate+up+SiLU, P3 RS+inject + HC norm fusion, Volta WY2 GDN, Volta FA2
+  dense + sparse attention, cuBLAS grouped MoE, TP-EP 2 P2P and `--opt-in pf_hi`.
 - **Host-mapped PLE:** the 11.52 GB per-layer-embedding table maps from shard 2
   in host page cache (`ple-keeper` can warm and `mlock()` it on 16 GB hosts).
 - **One friendly CLI:** `beefast` wraps fetch/doctor/serve/bench/keeper and
@@ -128,6 +133,7 @@ optimizations for the Qwen4 VTQ path:
 | --- | --- |
 | [docs/QUICKSTART.md](docs/QUICKSTART.md) | Step-by-step install, fetch, config, serve, bench, keeper |
 | [docs/RESULTS.md](docs/RESULTS.md) | Current results, exact commands, methodology, gaps, history |
+| [docs/VERSIONS.md](docs/VERSIONS.md) | Version history, release links and progress tracker |
 | [docs/BUILD.md](docs/BUILD.md) | Presets, manual build, Qwen4-only cuts, PLE keeper, runtime env |
 | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Common errors: CUDA, model files, OOM, ports, V100S, ECC/undervolt |
 | [docs/CLI_AND_ENV.md](docs/CLI_AND_ENV.md) | Upstream CLI and environment variable reference |

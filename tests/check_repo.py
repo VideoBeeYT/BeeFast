@@ -95,12 +95,12 @@ def run_cmd(cmd, env=None, timeout=30):
 # 1. Required files
 # --------------------------------------------------------------------------
 REQUIRED_FILES = [
-    "README.md", "LICENSE", "NOTICE.md", "THIRD_PARTY_NOTICES.md",
+    "README.md", "VERSION", "LICENSE", "NOTICE.md", "THIRD_PARTY_NOTICES.md",
     "CMakeLists.txt", "CMakePresets.json", "AGENTS.md",
     "assets/make_beefast_results.py", "assets/beefast-results.png",
     "install.sh", "scripts/beefast",
     "docs/BUILD.md", "docs/RESULTS.md", "docs/QUICKSTART.md",
-    "docs/TROUBLESHOOTING.md", "docs/CLI_AND_ENV.md",
+    "docs/TROUBLESHOOTING.md", "docs/VERSIONS.md", "docs/CLI_AND_ENV.md",
     "docs/PRECISION_MODES.md", "tools/ple_keeper.c", "tools/README.md",
     ".gitignore", ".gitattributes", ".github/workflows/ci.yml",
     "CHANGELOG.md", "SECURITY.md", "CONTRIBUTING.md", "Makefile",
@@ -540,8 +540,8 @@ def test_results_consistency():
     gen_path = ROOT / "assets" / "make_beefast_results.py"
     gen = norm(read_text(gen_path)) if gen_path.is_file() else ""
 
-    common_required = ["5,907", "0.693", "403.8", "422.1", "9.68", "121 ms",
-                       "6,000", "500", "+200", "+100"]
+    common_required = ["6,055", "0.676", "403.8", "422.1", "9.68", "121 ms",
+                       "6,500", "6,000", "500", "+200", "+100"]
     for label, text in (("README.md", readme), ("docs/RESULTS.md", results)):
         for token in common_required:
             R.check("%s has results token %r" % (label, token), token in text)
@@ -551,12 +551,19 @@ def test_results_consistency():
                 "v100s" in text.lower() and "untested" in text.lower())
         R.check("%s has GPU0 +200 / GPU1 +200 offsets" % label,
                 "gpu0 +200" in text.lower() and "gpu1 +200" in text.lower())
-    for token in ("5,907", "0.693", "403.8", "422.1", "9.68", "121 ms", "+200", "6,000", "500"):
+    for token in ("6,055", "0.676", "403.8", "422.1", "9.68", "121 ms", "+200", "6,000", "6,500", "500"):
         R.check("image generator has results token %r" % token, token in gen)
     R.check("image generator labels targets as targets",
-            "target 6,000" in gen.lower() and "target 500" in gen.lower())
+            "target 6,500" in gen.lower() and "target 500" in gen.lower())
     R.check("README links the results image",
             "assets/beefast-results.png" in read_text(ROOT / "README.md"))
+
+    ver = read_text(ROOT / "VERSION").strip() if (ROOT / "VERSION").is_file() else ""
+    R.check("VERSION is semver", bool(re.match(r"^\d+\.\d+\.\d+$", ver)), ver)
+    R.check("scripts/beefast reads VERSION file", "VERSION" in read_text(ROOT / "scripts" / "beefast"))
+    R.check("CHANGELOG has current version entry", ("## " + ver) in read_text(ROOT / "CHANGELOG.md"))
+    R.check("docs/VERSIONS.md exists and mentions current version", (ROOT / "docs" / "VERSIONS.md").is_file() and ("v" + ver) in read_text(ROOT / "docs" / "VERSIONS.md"))
+    R.check("README mentions current version", ("v" + ver) in read_text(ROOT / "README.md"))
 
 
 # --------------------------------------------------------------------------

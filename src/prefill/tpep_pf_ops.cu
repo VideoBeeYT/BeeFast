@@ -7331,4 +7331,229 @@ bool pf_ampere_dense_imma_try(uint32_t type, const kern::PfGemmArgs& a, cudaStre
 #endif
 }
 
+// Fused SiLU(g)*u -> VTQ 2x64 block-128 pre-rotated x_hi / scale for T64 down GEMM (paired with fused VTQ gate+up).
+__global__ void __launch_bounds__(256, 4) pf_tpep_prep_silu_hbuf_vtq_kernel(
+    const float* __restrict__ hbuf, int K, int max_npos,
+    const int32_t* __restrict__ n_tiles, const int32_t* __restrict__ order,
+    __half* __restrict__ xh, __half* __restrict__ xl, float* __restrict__ xs) {
+  __shared__ uint2 sm_dh[8][33];
+  __shared__ uint2 sm_dl[8][33];
+  __shared__ uint8_t sm_ok[8];
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5, lane = tid & 31;
+  const int t0 = static_cast<int>(blockIdx.x) * 8;
+  const int lim = n_tiles ? min(max_npos, n_tiles[1]) : max_npos;
+  if (t0 >= lim) return;
+  const int t = t0 + warp;
+  const bool in_bounds = (t < lim);
+  const bool pad = in_bounds && order && (order[t] < 0);
+  if (pad && lane == 0) xs[t] = 0.f;
+  const bool active = in_bounds && !pad;
+  if (lane == 0) sm_ok[warp] = active ? 1u : 0u;
+  __syncthreads();
+
+  const int B128 = K >> 7;
+  const float4* h4 = active ? reinterpret_cast<const float4*>(hbuf + static_cast<int64_t>(t) * K) : nullptr;
+  float4 reg_h[8];
+  const bool in_regs = (B128 <= 8);
+  float sc = 0.f;
+  if (active) {
+    float mx = 0.f;
+    for (int b = 0; b < B128; ++b) {
+      const float4 hv = __ldg(h4 + b * 32 + lane);
+      if (in_regs) reg_h[b] = hv;
+      mx = fmaxf(mx, fmaxf(fmaxf(fabsf(hv.x), fabsf(hv.y)), fmaxf(fabsf(hv.z), fabsf(hv.w))));
+    }
+    mx = warp_max_pos_f32(mx);
+    int e = 0;
+    if (mx > 0.f && isfinite(mx)) e = min(100, max(-114, 14 - ilogbf(mx)));
+    sc = ldexpf(1.f, e);
+    if (lane == 0) xs[t] = ldexpf(1.f, -e);
+  }
+
+  const int w_c8 = tid >> 4;
+  const int w_we = tid & 15;
+  const int w_row = w_we >> 1;
+  const int w_lane = (w_c8 << 1) | (w_we & 1);
+  const bool w_active = sm_ok[w_row] != 0;
+  const bool use_xl = xl != nullptr;
+  uint2* const xh2 = reinterpret_cast<uint2*>(xh);
+  uint2* const xl2 = use_xl ? reinterpret_cast<uint2*>(xl) : nullptr;
+  const int64_t grp_base_u2 = 2 * static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(K);
+
+  for (int b = 0; b < B128; ++b) {
+    if (active) {
+      float4 hv;
+      if (in_regs) hv = reg_h[b];
+      else hv = __ldg(h4 + b * 32 + lane);
+      float v0 = hv.x * sc, v1 = hv.y * sc, v2 = hv.z * sc, v3 = hv.w * sc;
+      quant::vtq::rot128_2x64_in_reg(v0, v1, v2, v3, lane);
+      v0 *= 0.0625f; v1 *= 0.0625f; v2 *= 0.0625f; v3 *= 0.0625f;
+      const __half h0 = pf_flush(v0), h1 = pf_flush(v1), h2 = pf_flush(v2), h3 = pf_flush(v3);
+      const __half2 hp0 = __halves2half2(h0, h1), hp1 = __halves2half2(h2, h3);
+      sm_dh[warp][lane] = make_uint2(*reinterpret_cast<const uint32_t*>(&hp0),
+                                     *reinterpret_cast<const uint32_t*>(&hp1));
+      if (use_xl) {
+        const __half l0 = pf_flush(v0 - __half2float(h0)), l1 = pf_flush(v1 - __half2float(h1));
+        const __half l2 = pf_flush(v2 - __half2float(h2)), l3 = pf_flush(v3 - __half2float(h3));
+        const __half2 lp0 = __halves2half2(l0, l1), lp1 = __halves2half2(l2, l3);
+        sm_dl[warp][lane] = make_uint2(*reinterpret_cast<const uint32_t*>(&lp0),
+                                       *reinterpret_cast<const uint32_t*>(&lp1));
+      }
+    }
+    __syncthreads();
+    if (w_active) {
+      const int64_t dst_u2 = grp_base_u2 + 16 * static_cast<int64_t>(16 * b + w_c8) + w_we;
+      xh2[dst_u2] = sm_dh[w_row][w_lane];
+      if (xl2) xl2[dst_u2] = sm_dl[w_row][w_lane];
+    }
+    __syncthreads();
+  }
+}
+
+void pf_tpep_prep_silu_hbuf_vtq(const float* h, int K, int max_npos, const int32_t* n_tiles, const int32_t* order,
+                                __half* xh, __half* xl, float* xs, float* xsum, cudaStream_t s) {
+  (void)xsum;  // VTQ 2x64 basis does not need the block sum
+  if (max_npos <= 0) return;
+  ProfScope ps(39, "prep_silu_vtq", s);
+  const unsigned gx = static_cast<unsigned>((max_npos + 7) / 8);
+  pf_tpep_prep_silu_hbuf_vtq_kernel<<<gx, 256, 0, s>>>(h, K, max_npos, n_tiles, order, xh, xl, xs);
+  VX_CK(cudaGetLastError());
+}
+
+// Fused FP16-wire RS+inject + next-layer HC RMSNorm (1-pass hyper update/norm; saves one 67 MB hyper read per mix).
+__global__ void __launch_bounds__(256) pf_tpep_rs_inject_hc_norm_kernel(
+    PfTpEpView view, int slot, int r_lo, int n_loc, const float* __restrict__ inj_loc,
+    float* __restrict__ hy, const float* __restrict__ norm_w, Dims d, float* __restrict__ normed) {
+  __shared__ float sh[32];
+  const int lr = static_cast<int>(blockIdx.x);
+  if (lr >= n_loc) return;
+  const int h4 = d.H >> 2;
+  const int hch4 = h4 * d.HC;
+  const int gr = r_lo + lr;
+  const int tid = static_cast<int>(threadIdx.x);
+  float4 yv[4];
+#pragma unroll
+  for (int t = 0; t < 4; ++t) yv[t] = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+  for (int t = 0; t < 4; ++t) {
+    const int i4 = tid + t * 256;
+    if (i4 < h4) {
+      float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+      const size_t off4 = static_cast<size_t>(gr) * h4 + i4;
+      for (int p = 0; p < view.world; ++p) {
+        const uint2* sp = reinterpret_cast<const uint2*>(view.peer_ybuf[p][slot]) + off4;
+        const uint2 hv = (p == view.rank && !view.host_mode) ? *sp : pf_tp_ld_cv_u2(sp);
+        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&hv.x));
+        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&hv.y));
+        acc.x += f0.x; acc.y += f0.y; acc.z += f1.x; acc.w += f1.y;
+      }
+      yv[t] = acc;
+    }
+  }
+  uint2* const norm_h = reinterpret_cast<uint2*>(reinterpret_cast<__half*>(normed)) + static_cast<size_t>(lr) * hch4;
+  float4* const hyp_row = reinterpret_cast<float4*>(hy + static_cast<size_t>(gr) * d.HC * d.H);
+  for (int s = 0; s < d.HC; ++s) {
+    const float ij = __ldg(inj_loc + static_cast<size_t>(lr) * d.HC + s);
+    float4* hy4 = hyp_row + static_cast<size_t>(s) * h4;
+    float4 nv[4];
+    float ss = 0.f;
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+      const int i4 = tid + t * 256;
+      if (i4 < h4) {
+        const float4 cur = hy4[i4];
+        const float4 v = make_float4(fmaf(yv[t].x, ij, cur.x), fmaf(yv[t].y, ij, cur.y),
+                                     fmaf(yv[t].z, ij, cur.z), fmaf(yv[t].w, ij, cur.w));
+        hy4[i4] = v;
+        nv[t] = v;
+        ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss))));
+      }
+    }
+    ss = block_sum(ss, sh);
+    const float rr = rsqrtf(ss / static_cast<float>(d.H) + d.eps);
+    const float4* w4 = reinterpret_cast<const float4*>(norm_w + static_cast<size_t>(s) * d.H);
+    uint2* yh = norm_h + static_cast<size_t>(s) * h4;
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+      const int i4 = tid + t * 256;
+      if (i4 < h4) {
+        const float4 v = nv[t];
+        const float4 wv = __ldg(w4 + i4);
+        const float4 o = make_float4(v.x * rr * wv.x, v.y * rr * wv.y, v.z * rr * wv.z, v.w * rr * wv.w);
+        const __half2 h01 = __floats2half2_rn(o.x, o.y);
+        const __half2 h23 = __floats2half2_rn(o.z, o.w);
+        yh[i4] = make_uint2(*reinterpret_cast<const uint32_t*>(&h01),
+                            *reinterpret_cast<const uint32_t*>(&h23));
+      }
+    }
+  }
+}
+
+static bool pf_tpep_fused_rs_norm_preconditions(const PfTpEpView& view, int n, bool hilo, bool repro_or_exact,
+                                                const Dims& d, const float* norm_w, float* normed) {
+  if (repro_or_exact || view.host_mode != 0 || view.world != 2 || !pf_tpep_fp16_wire_enabled(hilo)) return false;
+  if (d.H <= 0 || d.H > 4096 || (d.H & 3) != 0 || d.HC <= 0 || d.HC > 8 || d.HCH != d.H * d.HC) return false;
+  if (!norm_w || !normed || n <= 0) return false;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+  if (pf_tpep_device_shared(dev) || !pf_tpep_cublas_is_tpep_active(dev) || !pf_tpep_cublas_enabled(false)) return false;
+  return true;
+}
+
+bool pf_tpep_try_rs_inject_hc_norm(const PfTpEpView& view, int slot, uint64_t seq, int n,
+                                   const float* inj_loc, float* hy, bool hilo, cudaStream_t s, bool repro_or_exact,
+                                   const Dims& d, const float* norm_w, float* normed) {
+  if (!pf_tpep_fused_rs_norm_preconditions(view, n, hilo, repro_or_exact, d, norm_w, normed)) return false;
+  int r_lo = 0, n_loc = 0;
+  pf_tpep_sp_range(view.rank, view.world, n, r_lo, n_loc);
+  if (n_loc <= 0) return false;
+  int dev = 0;
+  (void)cudaGetDevice(&dev);
+  pf_tpep_cublas_invalidate_x(dev);
+  const int fslot = static_cast<int>(seq & 3ull);
+  { ProfScope ps(7, "ar_bar1", s); pf_tpep_barrier_kernel<<<1, 32, 0, s>>>(view, fslot, seq); }
+  {
+    ProfScope ps(35, "sp_rs_hc_norm", s);
+    pf_tpep_rs_inject_hc_norm_kernel<<<n_loc, 256, 0, s>>>(view, slot, r_lo, n_loc, inj_loc, hy, norm_w, d, normed);
+  }
+  VX_CK(cudaGetLastError());
+  if (!pf_tpep_cublas_register_xhi_ext(dev, normed, reinterpret_cast<__half*>(normed), d.HCH, n_loc, d.HCH, s))
+    return false;
+  return true;
+}
+
+bool pf_tpep_try_moe_combine_rs_inject_hc_norm(const PfTpEpView& view, int slot, uint64_t seq, int n,
+                                               unsigned long long* yfx, const float* sg, const float* shared,
+                                               int sh_sharded, const float* inj_loc, float* hy, bool hilo,
+                                               cudaStream_t s, bool repro_or_exact,
+                                               const Dims& d, const float* norm_w, float* normed) {
+  if (!pf_tpep_fused_rs_norm_preconditions(view, n, hilo, repro_or_exact, d, norm_w, normed)) return false;
+  int r_lo = 0, n_loc = 0;
+  pf_tpep_sp_range(view.rank, view.world, n, r_lo, n_loc);
+  if (n_loc <= 0) return false;
+  int dev = 0;
+  (void)cudaGetDevice(&dev);
+  const int add_sh = (sh_sharded != 0 || view.rank == 0) ? 1 : 0;
+  const int h4 = d.H >> 2;
+  const int bdim = (h4 % 160 == 0) ? 160 : 128;
+  float* prep_dst = view.peer_ybuf[view.rank][slot];
+  {
+    ProfScope ps(12, "moe_prep_ybuf", s);
+    pf_tpep_moe_prep_ybuf_f16_kernel<<<dim3((h4 + bdim - 1) / bdim, n), bdim, 0, s>>>(
+        yfx, sg, shared, add_sh, h4, n, prep_dst);
+  }
+  pf_tpep_cublas_invalidate_x(dev);
+  const int fslot = static_cast<int>(seq & 3ull);
+  { ProfScope ps(7, "ar_bar1", s); pf_tpep_barrier_kernel<<<1, 32, 0, s>>>(view, fslot, seq); }
+  {
+    ProfScope ps(35, "sp_rs_hc_norm", s);
+    pf_tpep_rs_inject_hc_norm_kernel<<<n_loc, 256, 0, s>>>(view, slot, r_lo, n_loc, inj_loc, hy, norm_w, d, normed);
+  }
+  VX_CK(cudaGetLastError());
+  if (!pf_tpep_cublas_register_xhi_ext(dev, normed, reinterpret_cast<__half*>(normed), d.HCH, n_loc, d.HCH, s))
+    return false;
+  return true;
+}
+
 }  // namespace vx::gpu

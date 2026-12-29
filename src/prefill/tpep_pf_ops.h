@@ -212,6 +212,8 @@ void pf_tpep_silu_mul_dyn(const float* g, const float* u, int ff, float* h, int 
                           const int32_t* n_tiles, const int32_t* order, cudaStream_t s);
 void pf_tpep_prep_x_dyn(const float* x, int K, int max_npos, const int32_t* n_tiles, const int32_t* order,
                         __half* xh, __half* xl, float* xs, float* xsum, cudaStream_t s);
+void pf_tpep_prep_silu_hbuf_vtq(const float* h, int K, int max_npos, const int32_t* n_tiles, const int32_t* order,
+                                __half* xh, __half* xl, float* xs, float* xsum, cudaStream_t s);
 
 // Sequence-Parallel HC mix + NVLink AllGather / ReduceScatter+Inject / End-of-pass Hyper AllGather
 void pf_tpep_hc_mix_sp(const float* mw, const float* normed, kern::Dims d, int n_loc,
@@ -229,6 +231,14 @@ void pf_tpep_moe_combine_rs_inject(const PfTpEpView& view, int slot, uint64_t se
                                    int sh_sharded, const float* inj_loc, float* hy, bool hilo, cudaStream_t s,
                                    bool repro_or_exact = false);
 void pf_tpep_pack_ybuf(const float* src, float* dst, int H, int n, bool fp16_wire, cudaStream_t s);
+bool pf_tpep_try_rs_inject_hc_norm(const PfTpEpView& view, int slot, uint64_t seq, int n,
+                                   const float* inj_loc, float* hy, bool hilo, cudaStream_t s, bool repro_or_exact,
+                                   const kern::Dims& d, const float* norm_w, float* normed);
+bool pf_tpep_try_moe_combine_rs_inject_hc_norm(const PfTpEpView& view, int slot, uint64_t seq, int n,
+                                               unsigned long long* yfx, const float* sg, const float* shared,
+                                               int sh_sharded, const float* inj_loc, float* hy, bool hilo,
+                                               cudaStream_t s, bool repro_or_exact,
+                                               const kern::Dims& d, const float* norm_w, float* normed);
 void pf_tpep_allgather_hyper(const PfTpEpView& view, uint64_t seq0, int r0, int n, float* hyper_base, cudaStream_t s);
 
 // Non-SP NVLink P2P AllReduce + fused HC inject (fallback for tiny n < 16 or term_dead)

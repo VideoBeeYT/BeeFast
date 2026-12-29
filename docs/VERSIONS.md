@@ -1,0 +1,38 @@
+# BeeFast Versions and Progress
+
+BeeFast versions are tracked with semantic versioning. Each release has a git
+tag, a GitHub Release, an entry in [CHANGELOG.md](../CHANGELOG.md) and new
+measured results below. The machine-readable current version is [VERSION](../VERSION).
+
+| Version | Date | Prefill (4K warm) | Decode (median / peak) | Context | Main changes |
+| --- | --- | --- | --- | --- | --- |
+| [v0.1.0](https://github.com/VideoBeeYT/BeeFast/releases/tag/v0.1.0) | 2026-12-29 | 5,757 tok/s (0.711 s) | 403.8 / 422.1 tok/s | 256K verified | Initial public snapshot: Qwen4-only V100 build, installer/CLI, docs, tests, DFlash2-B16 defaults |
+| [v0.2.0](https://github.com/VideoBeeYT/BeeFast/releases/tag/v0.2.0) | 2026-12-29 | 5,907 tok/s (0.693 s) | 403.8 / 422.1 tok/s | 256K verified | Volta two-stage WY GDN wired (5,757 -> 5,907); user-facing AGENTS playbook; MIT cleanup; CLI/doctor audit fixes; rig +200/+200 |
+| [v0.3.0](https://github.com/VideoBeeYT/BeeFast/releases/tag/v0.3.0) | 2026-12-29 | **6,055 tok/s (0.676 s)** | 403.8 / 422.1 tok/s | 256K verified | **6,000 tok/s prefill milestone broken:** P1 direct FP16 attention output, P2 fused VTQ gate+up+SiLU, P3 RS+inject+HC norm fusion; P4-P6 rejected as slower; version tracking + milestone art |
+| Next (planned) | TBD | target 6,500 tok/s | target 500 tok/s | target 1M streaming | Remaining prefill gap ~46 ms; decode verify fusion, drafter retrain (dflash2 on 2x RTX PRO 6000 in progress), 1M int8 streaming, GPU cohere vision, load-time and easy-update improvements |
+
+## Reading the numbers
+
+- All figures are from one reference rig: 2x Tesla V100-PCIE-16GB (`sm_70`,
+  PCIe, 80 SMs), Xeon E5-1650 without AVX2, 16 GB host RAM, 200 W cap, ECC on,
+  HBM stock 877.5 MHz, UnderVolta +200/+200, 85% chassis fans.
+- Prefill = 4,096-token prompt, warm steady runs; Decode = 256-token code
+  prompt, greedy T=0, strict `--no-relax`, DFlash2-B16 drafter, PLE keeper
+  resident.
+- `v0.1.0`/`v0.2.0`/`v0.3.0` releases are historical snapshots; the roadmap
+  row is a goal, not a measured claim.
+- Version labels are also used in the source `VERSION` file and printed by
+  `beefast --version` / `beefast version`.
+
+## Roadmap progress tracker
+
+| Goal | Target | Best measured | Status |
+| --- | ---: | ---: | --- |
+| Prefill 4K | 6,000 tok/s | 6,055 tok/s (v0.3.0) | **Reached** |
+| Prefill 4K stretch | 6,500 tok/s | 6,055 tok/s (v0.3.0) | 93% - in progress |
+| Decode code prompt | 500 tok/s | 403.8 median / 422.1 peak | ~81% median - in progress |
+| Context | 1M tokens | 256K verified (F16 KV) | 1M int8 streaming design/patches ready, not yet shipped |
+| GPU vision | max quality BF16/FP32 on GPU | CPU fallback today | plan ready, CUDA vision TU not yet wired |
+| Load time | faster startup | ~134-140 s prefill / ~164-177 s decode+serve cold | parallel rank load + ordered expert prefetch proposed |
+| Easy updates | one-command update | manual git pull + rebuild | design report ready (`UPDATER_INVESTIGATION`); not yet in CLI |
+| Drafter | higher E[tau] | E[tau] 9.68 (KO B16); Swift B8 tested 5.88 | DFlash2 retrain on 2x RTX PRO 6000 in progress (community) |

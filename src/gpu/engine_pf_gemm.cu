@@ -187,6 +187,19 @@ void launch_pf_gemm_f32_dense_exact_lpr(const PfGemmArgs& a, bool aligned16, cud
 namespace vx::gpu {
 namespace {
 
+bool pf_tpep_try_launch_vtq_gu_silu_type(uint32_t type, const PfGemmArgs& a, int64_t slab_gu, float* hbuf,
+                                         dim3 grid, cudaStream_t s, int cc) {
+  switch (type) {
+    case T_VTQ_T2:   return vx::arch::try_launch_pf_vtq_gu_silu<T_VTQ_T2>(a, slab_gu, hbuf, grid, s, cc);
+    case T_VTQ_T2P5: return vx::arch::try_launch_pf_vtq_gu_silu<T_VTQ_T2P5>(a, slab_gu, hbuf, grid, s, cc);
+    case T_VTQ_T3:   return vx::arch::try_launch_pf_vtq_gu_silu<T_VTQ_T3>(a, slab_gu, hbuf, grid, s, cc);
+    case T_VTQ_T3P5: return vx::arch::try_launch_pf_vtq_gu_silu<T_VTQ_T3P5>(a, slab_gu, hbuf, grid, s, cc);
+    case T_VTQ_T4:   return vx::arch::try_launch_pf_vtq_gu_silu<T_VTQ_T4>(a, slab_gu, hbuf, grid, s, cc);
+    case T_VTQ_T5:   return vx::arch::try_launch_pf_vtq_gu_silu<T_VTQ_T5>(a, slab_gu, hbuf, grid, s, cc);
+    default:         return false;
+  }
+}
+
 
 // Fast warp-coalesced Q6_K -> FP16 (*64) dequant: 1 warp (32 lanes) = 1 superblock (256 elems, 210 B)
 __global__ void __launch_bounds__(256) pf_deq_q6k_f16_kernel(
@@ -457,7 +470,7 @@ __global__ void __launch_bounds__(256) pf_deq_ggml_to_f16_kernel(
 }
 
 template <int T>
-bool pf_try_tpep_cublas_dense(const PfGemmArgs& a, bool hilo, cudaStream_t s) {
+bool pf_try_tpep_cublas_dense(const PfGemmArgs& a, bool hilo, cudaStream_t s, bool out_f16 = false) {
   if constexpr (T == T_F16 || T == T_BF16 || T == T_Q8_0 || T == T_Q6_K || T == T_Q4_K ||
                 T == T_Q5_K || T == T_IQ4_XS || T == T_IQ4_NL || T == T_Q4_0 || T == T_Q5_0) {
     if (a.tiles || a.mode != PF_OUT_STORE || !a.raw_x || !a.w || !a.y || a.n_tok < 16 ||
@@ -528,12 +541,13 @@ bool pf_try_tpep_cublas_dense(const PfGemmArgs& a, bool hilo, cudaStream_t s) {
       pf_deq_ggml_to_f16_kernel<T><<<gd, 256, 0, s>>>(a.w, a.row_bytes, a.M, a.K, D.w_f16);
       wf16 = D.w_f16;
     }
-    pf_tpep_cublas_prepare_x_and_gemm_locked(D, a, wf16, hilo, s, alpha);
+    PfGemmArgs af = a;
+    if (out_f16) af.epi = EPI_NONE;
+    pf_tpep_cublas_prepare_x_and_gemm_locked(D, af, wf16, hilo, s, alpha, out_f16);
     return true;
   }
   return false;
 }
-
 
 template <int T, bool HILO, bool L4 = false>
 void pf_launch_h(PfGemmArgs a, dim3 grid, cudaStream_t s, int cc) {
@@ -645,6 +659,25 @@ void pf_launch_nl3(const PfGemmArgs& a, dim3 grid, cudaStream_t s) {
 
 }  // namespace
 
+// Direct FP16-output dense GEMM for attention output wire buffers (skips the FP32 out + FP16 pack).
+bool pf_tpep_try_dense_f16_out(uint32_t type, const PfGemmArgs& a, cudaStream_t s) {
+  if (a.epi != EPI_NONE || !a.raw_x || !a.w || !a.y || a.n_tok < 16 || (a.K & 31) != 0 || (a.raw_ldx & 3) != 0)
+    return false;
+  switch (type) {
+    case T_F16:   return pf_try_tpep_cublas_dense<T_F16>(a, false, s, true);
+    case T_BF16:  return pf_try_tpep_cublas_dense<T_BF16>(a, false, s, true);
+    case T_Q8_0:  return pf_try_tpep_cublas_dense<T_Q8_0>(a, false, s, true);
+    case T_Q6_K:  return pf_try_tpep_cublas_dense<T_Q6_K>(a, false, s, true);
+    case T_Q4_K:  return pf_try_tpep_cublas_dense<T_Q4_K>(a, false, s, true);
+    case T_Q5_K:  return pf_try_tpep_cublas_dense<T_Q5_K>(a, false, s, true);
+    case T_IQ4_XS:return pf_try_tpep_cublas_dense<T_IQ4_XS>(a, false, s, true);
+    case T_IQ4_NL:return pf_try_tpep_cublas_dense<T_IQ4_NL>(a, false, s, true);
+    case T_Q4_0:  return pf_try_tpep_cublas_dense<T_Q4_0>(a, false, s, true);
+    case T_Q5_0:  return pf_try_tpep_cublas_dense<T_Q5_0>(a, false, s, true);
+    default: return false;
+  }
+}
+
 void pf_init_gemm_tables() {
   VX_CK(cudaMemcpyToSymbol(d_iq1s_grid_gpu, quant::iq1s_grid_gpu, sizeof quant::iq1s_grid_gpu));
   VX_CK(cudaMemcpyToSymbol(d_iq2xxs_grid, quant::iq2xxs_grid, sizeof quant::iq2xxs_grid));
@@ -728,10 +761,6 @@ void pf_preload_gemm_kernels() {
     VX_CK(cudaFuncGetAttributes(&fa, f));
 }
 
-bool pf_tpep_launch_moe_gu_silu(uint32_t, const PfGemmArgs&, int64_t, float*, dim3, cudaStream_t) {
-  return false;
-}
-
 bool pf_fitq_t64_available(int cc_major) {
   int dev = 0;
   if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0) {
@@ -743,6 +772,15 @@ bool pf_fitq_t64_available(int cc_major) {
     }
   }
   return vx::arch::pf_fitq_t64_supported(cc_major * 10);
+}
+
+bool pf_tpep_launch_moe_gu_silu(uint32_t type, const PfGemmArgs& a, int64_t slab_gu, float* hbuf,
+                                   dim3 grid, cudaStream_t s) {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+  const int cc = pf_device_cc();
+  if (pf_tpep_try_launch_vtq_gu_silu_type(type, a, slab_gu, hbuf, grid, s, cc)) return true;
+  return false;
 }
 
 void pf_launch(uint32_t type, const PfGemmArgs& a, dim3 grid, cudaStream_t s) {

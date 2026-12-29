@@ -1,26 +1,76 @@
 # Changelog
 
-All notable changes to BeeFast are documented here.
+All notable changes to BeeFast are documented here. Versions use semantic
+versioning and every release has a matching git tag and GitHub Release; see
+[docs/VERSIONS.md](docs/VERSIONS.md) for the progress table.
 
-## Unreleased - 2026-12-29
+## 0.3.0 - 2026-12-29
+
+### Highlights
+
+- **6,000 tok/s prefill milestone broken:** 4K warm prefill reached
+  **6,055 tok/s (0.676 s)**, up from 5,907 tok/s (0.693 s) in 0.2.0 (+148
+  tok/s); next token unchanged (`23683`), 0 failures.
+- **Winning prefill patches (default on):**
+  - P1 direct FP16 attention output GEMM (skips the FP32 attention-output
+    write and `pack_ybuf` round-trip).
+  - P2 fused VTQ gate+up+SiLU using the existing Volta fused kernel and
+    pre-rotated hbuf prep.
+  - P3 fused RS+inject with next-layer HC norm (single hyper pass).
+- **Rejected in A/B (not shipped/default off in experiments):** P4 AG-overlap
+  + local projections, P5 2-head dense FA2, P6 FFN AG/shared overlap were all
+  slower than baseline in the combined run; int8 P2P wire (5,210 tok/s) and
+  WY CH=64 (5,866 tok/s) remain slower too.
+- **Milestone artwork:** `assets/beefast-milestone.png` (generator
+  `assets/make_beefast_milestone.py`).
+- **Version tracking:** `VERSION`, `docs/VERSIONS.md`, versioned CHANGELOG,
+  git tags and GitHub Releases; `beefast --version` reads `VERSION`.
+
+### Latest measured results (one 2x V100-16GB rig)
+
+- **Prefill (4,096-token prompt, warm steady):** 6,055 tok/s in 0.676 s
+  (6,000 tok/s milestone reached; 93% of the next 6,500 tok/s stretch goal).
+- **Decode (code prompt, 256 tokens, T=0):** 403.8 tok/s median / 422.1 tok/s
+  peak (target 500 tok/s; not yet reached, about 81% median).
+- **Speculation / latency:** E[tau] 9.68 (765 tokens / 79 windows), TTFT 121 ms.
+- **Context:** 256K verified (`--ctx 262144`); 1M streaming mode is in progress
+  and not claimed as shipped.
+- **Undervolt / clocks on the test rig:** UnderVolta RAM-only VFE offsets
+  GPU0 +200 / GPU1 +200 (card-specific; GPU1 failed a sustained soak at +300;
+  uniform +100 is the safe floor for new cards). SM 1380 MHz, HBM 877.5 MHz
+  stock, 200 W cap, ECC on. HBM is never overclocked.
+- **Tesla V100S (PCIe 32GB):** untested. The sm_70 build is expected to run on
+  V100S, but no V100S tuning, validation or performance claims are made.
+
+### Known limitations
+
+- Experimental personal fork; only the Swift-Qwen4-35B-A3B VTQ 1.1 4.0 bpw /
+  DFlash2-B16 / `VX_CPU_ISA=scalar` path is tuned and tested.
+- 16 GB host RAM is tight when the PLE keeper locks about 11 GB.
+- Upstream VoltaXceed brand/version strings are preserved.
+- See `docs/RESULTS.md`, `docs/BUILD.md`, `docs/TROUBLESHOOTING.md`, and
+  `SECURITY.md` for details and safety notes.
+
+## 0.2.0 - 2026-12-29
 
 - **Prefill:** wire the Volta two-stage WY GDN path (`pf_gdn_wy2_volta.cuh`)
   into `pf_launch_gdn_gch_tpep`; 4K warm prefill **5,757 -> 5,907 tok/s**
   (0.693 s), next token unchanged (`23683`), 0 failures. CH=64 variant was
   slower (5,866 tok/s); int8 P2P wire was slower (5,210 tok/s) and stays off.
-- **Undervolt reference rig:** offsets now **GPU0 +200 / GPU1 +200** after a
-  fresh 300 s hard soak passed and UnderVolta auto-calibration settled on the
-  same offsets; GPU1 +300 remains banned.
+- **Undervolt reference rig:** offsets **GPU0 +200 / GPU1 +200** after a fresh
+  300 s hard soak passed and UnderVolta auto-calibration settled on the same
+  offsets; GPU1 +300 remains banned.
 - **License:** remove the Anthropic/Claude-specific restriction and exception;
   both repos now use plain MIT terms.
-- **CLI/docs audit fixes:** `beefast serve` now uses the documented
-  `BEEFAST_CTX` default (262144 = 256K) instead of the 4096 benchmark context;
-  `beefast doctor` accepts stock V100S 250 W caps; `scripts/bee-rebuild.sh`
-  defaults to `bee-qwen4`; `LICENSE` is standard MIT so GitHub detects MIT;
-  CI now runs `tests/test_cli.sh`; QUICKSTART/AGENTS/image wording corrected.
-- **Docs for AI agents:** `AGENTS.md` is now a user-facing AI-agent
-  installation, setup and troubleshooting playbook (linked prominently in
-  `README.md`); contributor/maintainer notes moved to `docs/MAINTAINERS.md`.
+- **CLI/docs audit fixes:** `beefast serve` uses `BEEFAST_CTX` (256K default)
+  instead of the 4096 benchmark context; `beefast doctor` accepts stock V100S
+  250 W caps; `scripts/bee-rebuild.sh` defaults to `bee-qwen4`; `LICENSE` is
+  standard MIT so GitHub detects MIT; CI runs `tests/test_cli.sh`.
+- **Docs for AI agents:** `AGENTS.md` is a user-facing AI-agent installation,
+  setup and troubleshooting playbook linked prominently in `README.md`;
+  contributor/maintainer notes moved to `docs/MAINTAINERS.md`.
+- Results at this tag: prefill 5,907 tok/s (0.693 s), decode 403.8 median /
+  422.1 peak tok/s, E[tau] 9.68, TTFT 121 ms, 256K context verified.
 
 ## 0.1.0 - 2026-12-29
 
@@ -42,38 +92,15 @@ targeting Qwen4-35B-A3B VTQ 1.1 4.0 bpw inference on 2x Tesla V100-PCIE-16GB
   `--opt-in pf_hi`.
 - **Host-mapped PLE:** PLE table mapped from shard 2 with optional
   `tools/ple_keeper.c` helper to warm and `mlock` it in host page cache.
-- **Startup and link tuning:** peer probing, `VX_MMAP_PREFETCH=0`, optional
-  `VX_DECODE_PHASES=1`, and host/PCIe transfer tweaks for the Xeon + V100 rig.
-- **Tooling and packaging:** one-command installer/CLI workflow (see
-  `README.md` and `docs/QUICKSTART.md`), offline repository checks
-  (`tests/check_repo.sh`), GitHub Actions CI, changelog, security and
-  contribution guides.
+- **Tooling and packaging:** one-command installer/CLI workflow, offline
+  repository checks, GitHub Actions CI, changelog, security and contribution
+  guides; 256K context verified live (`--ctx 262144`).
 
-### Latest measured results (one 2x V100-16GB rig)
+### Measured results at 0.1.0
 
-- **Prefill (4,096-token prompt, warm steady):** 5,907 tok/s in 0.693 s
-  (target 6,000 tok/s; not yet reached, about 98% of target).
+- **Prefill (4,096-token prompt, warm steady):** 5,757 tok/s in 0.711 s
+  (original 6,000 tok/s target not yet reached: 96%).
 - **Decode (code prompt, 256 tokens, T=0):** 403.8 tok/s median / 422.1 tok/s
-  peak (target 500 tok/s; not yet reached, about 81% median of target).
-- **Speculation / latency:** E[tau] 9.68 (765 tokens / 79 windows), TTFT
-  121 ms.
-- **Undervolt / clocks on the test rig:** UnderVolta RAM-only VFE offsets
-  GPU0 +200 / GPU1 +200 (card-specific; GPU1 failed a sustained soak at +300;
-  uniform +100 is the safe floor for new cards). SM 1380 MHz, HBM 877.5 MHz
-  stock, 200 W cap, ECC on. HBM is never overclocked.
-- **Targets not reached:** 6,000 tok/s prefill and 500 tok/s decode remain
-  future targets. Results are from one rig and two cards; other V100 cards,
-  hosts, drivers, cooling, or model revisions may differ.
-- **Tesla V100S (PCIe 32GB):** untested. The sm_70 build is expected to run on
-  V100S, but no tuning, validation, or performance claims are made; keep HBM
-  stock (~1107 MHz), do not force the V100 1380 MHz lock / 200 W V100 policy,
-  and use UnderVolta's own-dump payload flow + verify/stress/calibrate.
-
-### Known limitations
-
-- Experimental personal fork; only the Swift-Qwen4-35B-A3B VTQ 1.1 4.0 bpw /
-  DFlash2-B16 / `VX_CPU_ISA=scalar` path is tuned and tested.
-- 16 GB host RAM is tight when the PLE keeper locks about 11 GB.
-- Upstream VoltaXceed brand/version strings are preserved.
-- See `docs/RESULTS.md`, `docs/BUILD.md`, `docs/TROUBLESHOOTING.md`, and
-  `SECURITY.md` for details and safety notes.
+  peak, E[tau] 9.68, TTFT 121 ms.
+- **Known limitations:** experimental fork, one rig only; 16 GB host RAM is
+  tight with the PLE keeper; V100S untested; see docs.

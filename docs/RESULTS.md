@@ -8,14 +8,16 @@ with cards, host, drivers, cooling, ambient, model revisions and flags.
 
 | Metric | Result | Target | Status |
 | --- | ---: | ---: | --- |
-| Prefill, 4,096-token prompt (warm steady) | **5,907 tok/s** in 0.693 s | 6,000 tok/s | 98% of target, **not reached** |
+| Prefill, 4,096-token prompt (warm steady) | **6,055 tok/s** in 0.676 s | 6,500 tok/s (stretch) | **6,000 milestone reached**; 93% of 6,500 stretch target |
 | Decode, code prompt, 256 tokens, greedy T=0 | **403.8 tok/s median / 422.1 tok/s peak** | 500 tok/s | 81% median / 84% peak, **not reached** |
 | Speculation efficiency | E[tau] 9.68 (765 tokens / 79 windows) | - | mean accepted window length |
 | Decode TTFT | 121 ms | - | first token after prompt prefill |
 
-The targets of 6,000 tok/s prefill and 500 tok/s decode on this 2x V100-16GB
-rig are **not yet reached**. BeeFast is under active development; treat every
-number as one data point on one rig, not a guarantee.
+The original **6,000 tok/s prefill milestone is reached** (6,055 tok/s in
+0.676 s). The next stretch targets - 6,500 tok/s prefill, 500 tok/s decode and
+1M context - are **not yet reached**. BeeFast is under active development;
+treat every number as one data point on one rig, not a guarantee. Version
+history and progress: [docs/VERSIONS.md](VERSIONS.md).
 
 ## Context support
 
@@ -75,8 +77,8 @@ export VX_ASSETS_DIR=/path/to/BeeFast/assets
 - **Prefill:** 4,096-token prompt (`benchmarks/prompts/qwen4_35b/ctx_4k.tok`,
   md5 `3149c92809b6f127dc362c74a9a85117`), `--bench 3` for the latest run
   (earlier baseline used `--bench 4`). Run 1 includes cold page-in; the
-  published figure uses warm steady runs 2-3 at 0.693 s (earlier 4,513 tok/s
-  baseline used runs 3-4 after a warm-up).
+  published figure uses warm steady runs 2-3 at 0.676 s (earlier 5,907 tok/s /
+  0.693 s run and 4,513 tok/s baseline are kept below as history).
 - **Decode:** single-stream code prompt
   `benchmarks/prompts/qwen4_35b/sparkdash/code_c1.json`
   (`sd_code_binary_search`, 256 generated tokens), `--each-item --n 1
@@ -87,7 +89,7 @@ export VX_ASSETS_DIR=/path/to/BeeFast/assets
   unsets drafter env vars. `VX_TP_HOST_FP16=0` and `--no-relax` are used in
   both. Targets are not claimed as reached.
 
-## Prefill: 5,907 tok/s at 4K (0.693 s)
+## Prefill: 6,055 tok/s at 4K (0.676 s; 6,000 milestone reached)
 
 Command (equivalent direct invocation; unset any inherited drafter variables):
 
@@ -115,13 +117,19 @@ unset VX_DRAFTER VX_DFLASH2_MODEL VX_DFLASH2_VOCAB VX_DFLASH2_BLOCK 2>/dev/null 
   --bench 3 --stage-link p2p
 ```
 
-Latest run: **5,907 tok/s** (0.693 s for 4,096 tokens) with FP16 attention
-reduce-scatter wire, HC/glue FP16 norm, dense-all Volta FA2, and the newly
-wired Volta two-stage WY GDN path (`pf_gdn_wy2_volta.cuh`, default on;
-`VX_PF_GDN_WY2=0` disables it). Next token remained `23683`; 0 failures.
-Earlier dense-all baseline was 5,757 tok/s (0.711 s). The int8 P2P wire
-experiment was slower (5,210 tok/s) and remains off by default; the CH=64 WY
-variant was also slower (5,866 tok/s), so CH=32 stays default.
+Latest run: **6,055 tok/s** (0.676 s for 4,096 tokens) with:
+- **P1** direct FP16 attention output GEMM (skips FP32 output + `pack_ybuf`),
+- **P2** fused VTQ gate+up+SiLU (existing Volta fused kernel + pre-rotated hbuf),
+- **P3** fused RS+inject with next-layer HC norm (one hyper pass),
+- Volta two-stage WY GDN, FP16 P2P wire, dense-all Volta FA2, cuBLAS VTQ MoE.
+
+Next token remained `23683`; 0 failures. The 5,907 tok/s (0.693 s) step added
+Volta WY2 GDN (`pf_gdn_wy2_volta.cuh`, default on; `VX_PF_GDN_WY2=0` disables),
+up from 5,757 tok/s (0.711 s). Experimental patches P4 AG-overlap + local
+projections, P5 2-head dense FA2 and P6 FFN AG/shared overlap were all slower
+in A/B and are not shipped/enabled. The int8 P2P wire experiment was slower
+(5,210 tok/s) and remains off by default; the CH=64 WY variant was also slower
+(5,866 tok/s), so CH=32 stays default.
 
 Earlier baseline runs (same prompt/protocol, before latest prefill changes):
 
@@ -190,7 +198,7 @@ snapshot.
 
 | Goal | Current | Needed | Ideas / status |
 | --- | ---: | ---: | --- |
-| Prefill 4K | 5,907 tok/s (0.693 s) | 6,000 tok/s (0.683 s) | Wiring Volta WY2 GDN cut GDN 0.519 -> 0.500 s and total 0.711 -> 0.693 s (5,757 -> 5,907 tok/s); remaining ~10 ms to target. P2P all-gather/RS ~195 ms dominates; next: overlap collectives / cut barrier cost. Not done |
+| Prefill 4K | **6,055 tok/s (0.676 s)** | 6,500 tok/s stretch (~0.630 s) | 6,000 milestone reached. P1+P2+P3 cut 5,907 -> 6,055 tok/s; remaining ~46 ms to 6,500. P4-P6 overlap/FA2 experiments were slower; next: profile remaining P2P/experts/GDN gaps. Not done |
 | Decode | 403.8 median / 422.1 peak | 500 tok/s | At E[tau] ~9.7, 500 tok/s needs ~19.4 ms/window vs ~24.3 ms; verify dominates (MoE ~10 ms, GDN ~5.3 ms, QSA ~4.3 ms, draft ~1.5 ms) |
 | TTFT | 121 ms | Lower | Draft prep and verify pipeline warm-up; not optimized yet |
 | Wider evaluation | 1 prompt, 3 reps | More prompts/kinds | Structured, prose, multi-context runs not done |
@@ -209,5 +217,6 @@ snapshot.
 - Model and DFlash2 drafter are external files not shipped in this repo; exact
   GGUF/drafter revisions matter.
 - Negative/regression notes: DFlash2 tree=1, forced full proposals,
-  FP16+CPU_REDUCE=0 host wire, host LL8, int8 P2P prefill wire (5,210 tok/s)
-  and WY CH=64 (5,866 tok/s) regressed or hung.
+  FP16+CPU_REDUCE=0 host wire, host LL8, int8 P2P prefill wire (5,210 tok/s),
+  WY CH=64 (5,866 tok/s), and prefill P4/P5/P6 overlap/FA2 experiments
+  regressed or hung.

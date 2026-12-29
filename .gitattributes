@@ -1,0 +1,29 @@
+# Normalize text files to LF in the repository and on checkout.
+* text=auto eol=lf
+
+# Explicit LF for documentation and scripts.
+*.md text eol=lf
+*.txt text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.c text eol=lf
+*.h text eol=lf
+*.cpp text eol=lf
+*.cuh text eol=lf
+*.cu text eol=lf
+*.cmake text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+benchmarks/prompts/** text eol=lf
+
+# Binary assets and data.
+*.png binary
+*.gif binary
+*.jpg binary
+*.jpeg binary
+*.bin binary
+*.gguf binary
+*.so binary
+*.dll binary
+*.exe binary

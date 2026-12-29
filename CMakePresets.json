@@ -1,0 +1,109 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 24,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "bee",
+      "displayName": "BeeFast V100 sm_70 Release (Ninja + gold)",
+      "description": "Fast single-arch (sm_70) Release build for 2x Tesla V100; builds only target vx.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-bee",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_COMPILER": "/usr/bin/c++",
+        "CMAKE_CUDA_COMPILER": "/usr/local/cuda-12.9/bin/nvcc",
+        "CMAKE_CUDA_HOST_COMPILER": "/usr/bin/c++",
+        "CX_FORK_PROFILE": "voltaxceed",
+        "CX_ARCH_PACKS": "volta;portable",
+        "CX_MODEL_SCOPE": "all",
+        "VX_CUDA": "ON",
+        "VX_CUDA_ARCH": "70-real",
+        "VX_KV_MODE": "f16",
+        "VX_MULTICALL": "ON",
+        "VX_CUDA_FATBIN_COMPRESS": "ON",
+        "VX_NATIVE_ARCH": "OFF",
+        "VX_WERROR": "OFF",
+        "CMAKE_EXE_LINKER_FLAGS": "-fuse-ld=gold -Wl,--threads -Wl,--thread-count=4",
+        "CMAKE_CUDA_FLAGS": "",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "bee-lean",
+      "displayName": "BeeFast V100 sm_70 Release, MoE-only (no dense/axd)",
+      "description": "Same as bee but MoE-only (no dense/axd, ds41, hy4): skips ~25 CUDA TUs for fastest Qwen4 iteration. Qwen4/MoE serving unchanged.",
+      "inherits": "bee",
+      "binaryDir": "${sourceDir}/build-bee-lean",
+      "cacheVariables": {
+        "CX_MODEL_SCOPE": "moe",
+        "CMAKE_CUDA_FLAGS": "",
+        "CX_ENABLE_DS41": "OFF",
+        "CX_ENABLE_HY4": "OFF"
+      }
+    },
+    {
+      "name": "bee-qwen4",
+      "displayName": "BeeFast Qwen4-only V100 sm_70 Release (minimal, stubbed unrelated models)",
+      "description": "Minimal Qwen4 VTQ/MoE build: excludes dense/axd, ds41, hy4, mistral5/gemma4 CUDA engines, vision CUDA, fitq2, engine_kcheck; stubs at link level. Target vx.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-qwen4",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_COMPILER": "/usr/bin/c++",
+        "CMAKE_CUDA_COMPILER": "/usr/local/cuda-12.9/bin/nvcc",
+        "CMAKE_CUDA_HOST_COMPILER": "/usr/bin/c++",
+        "CX_FORK_PROFILE": "voltaxceed",
+        "CX_ARCH_PACKS": "volta;portable",
+        "CX_MODEL_SCOPE": "all",
+        "VX_CUDA": "ON",
+        "VX_CUDA_ARCH": "70-real",
+        "VX_KV_MODE": "f16",
+        "VX_MULTICALL": "ON",
+        "VX_CUDA_FATBIN_COMPRESS": "ON",
+        "VX_NATIVE_ARCH": "OFF",
+        "VX_WERROR": "OFF",
+        "CMAKE_EXE_LINKER_FLAGS": "-fuse-ld=gold -Wl,--threads -Wl,--thread-count=4",
+        "CMAKE_CUDA_FLAGS": "",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "CX_ENABLE_DS41": "ON",
+        "CX_ENABLE_HY4": "ON",
+        "VX_QWEN4_ONLY": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "vx",
+      "configurePreset": "bee",
+      "targets": [
+        "vx"
+      ],
+      "jobs": 4
+    },
+    {
+      "name": "all",
+      "configurePreset": "bee",
+      "jobs": 4
+    },
+    {
+      "name": "vx-lean",
+      "configurePreset": "bee-lean",
+      "targets": [
+        "vx"
+      ],
+      "jobs": 4
+    },
+    {
+      "name": "vx-qwen4",
+      "configurePreset": "bee-qwen4",
+      "targets": [
+        "vx"
+      ],
+      "jobs": 6
+    }
+  ]
+}

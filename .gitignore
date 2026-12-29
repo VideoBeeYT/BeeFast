@@ -1,0 +1,76 @@
+# Build directories and build artifacts
+/build/
+/build-*/
+/out/
+/cmake-build-*/
+*.o
+*.obj
+*.a
+*.so
+*.so.*
+*.dll
+*.dylib
+*.exe
+*.fatbin
+*.cubin
+compile_commands.json
+.ninja_deps
+.ninja_log
+CMakeCache.txt
+CMakeFiles/
+
+# Local binaries
+/vx
+/vx-*
+/ple-keeper
+*.out
+
+# Runtime caches, logs, and temporary files
+*.log
+*.rc
+*.tmp
+*.temp
+*.bak
+*.orig
+*.rej
+*.pid
+*.state
+.cache/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Models, drafters, datasets, and other large local files
+*.gguf
+*.vxd
+*.d2tap
+*.mtphid
+*.vxp
+*.safetensors
+/models/
+/drafters/
+*.part
+
+# Private/team notes and secrets
+.team/
+.env
+.env.*
+secrets/
+*.pem
+*.key
+*.ppk
+*.kdbx
+*.password
+credentials.json
+
+# OS and editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+*~
+.idea/
+.vscode/

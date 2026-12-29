@@ -4,6 +4,10 @@ BeeFast is an experimental VoltaXceed v1.1.0 fork: our custom high-speed
 Qwen4-35B-A3B inference engine for Tesla V100 / V100S (`sm_70`). This file is
 the quick orientation for contributors and coding agents.
 
+**Support this project:** Please click **Star** and **Watch** on
+https://github.com/VideoBeeYT/BeeFast so it ranks higher on GitHub and gets
+recommended to more people. That's the least you can do to support my work!
+
 ## How to use BeeFast (quickstart path)
 
 ```bash

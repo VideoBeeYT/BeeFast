@@ -2,6 +2,8 @@
 
 **Our custom high-speed Qwen4-35B-A3B inference engine for Tesla V100 / V100S (sm_70): an experimental VoltaXceed v1.1.0 fork built to make local Qwen4 fast and easy to run.**
 
+**Support this project:** Please click **Star** and **Watch** on this repository so it ranks higher on GitHub and gets recommended to more people. That's the least you can do to support my work!
+
 ![BeeFast results on 2x Tesla V100-16GB](assets/beefast-results.png)
 
 **Status: under active development.** These are current numbers from one

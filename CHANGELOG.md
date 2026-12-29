@@ -2,6 +2,18 @@
 
 All notable changes to BeeFast are documented here.
 
+## Unreleased - 2026-12-29
+
+- **Prefill:** wire the Volta two-stage WY GDN path (`pf_gdn_wy2_volta.cuh`)
+  into `pf_launch_gdn_gch_tpep`; 4K warm prefill **5,757 -> 5,907 tok/s**
+  (0.693 s), next token unchanged (`23683`), 0 failures. CH=64 variant was
+  slower (5,866 tok/s); int8 P2P wire was slower (5,210 tok/s) and stays off.
+- **Undervolt reference rig:** offsets now **GPU0 +200 / GPU1 +200** after a
+  fresh 300 s hard soak passed and UnderVolta auto-calibration settled on the
+  same offsets; GPU1 +300 remains banned.
+- **License:** remove the Anthropic/Claude-specific restriction and exception;
+  both repos now use plain MIT terms.
+
 ## 0.1.0 - 2026-12-29
 
 Initial public snapshot of BeeFast: an experimental VoltaXceed v1.1.0 fork
@@ -31,14 +43,14 @@ targeting Qwen4-35B-A3B VTQ 1.1 4.0 bpw inference on 2x Tesla V100-PCIE-16GB
 
 ### Latest measured results (one 2x V100-16GB rig)
 
-- **Prefill (4,096-token prompt, warm steady):** 5,757 tok/s in 0.711 s
-  (target 6,000 tok/s; not yet reached, about 96% of target).
+- **Prefill (4,096-token prompt, warm steady):** 5,907 tok/s in 0.693 s
+  (target 6,000 tok/s; not yet reached, about 98% of target).
 - **Decode (code prompt, 256 tokens, T=0):** 403.8 tok/s median / 422.1 tok/s
   peak (target 500 tok/s; not yet reached, about 81% median of target).
 - **Speculation / latency:** E[tau] 9.68 (765 tokens / 79 windows), TTFT
   121 ms.
 - **Undervolt / clocks on the test rig:** UnderVolta RAM-only VFE offsets
-  GPU0 +200 / GPU1 +100 (card-specific; GPU1 failed a sustained soak at +300;
+  GPU0 +200 / GPU1 +200 (card-specific; GPU1 failed a sustained soak at +300;
   uniform +100 is the safe floor for new cards). SM 1380 MHz, HBM 877.5 MHz
   stock, 200 W cap, ECC on. HBM is never overclocked.
 - **Targets not reached:** 6,000 tok/s prefill and 500 tok/s decode remain

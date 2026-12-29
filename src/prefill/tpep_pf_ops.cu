@@ -14,6 +14,7 @@
 #include "kern/fitq_sp.cuh"
 #if defined(CX_ARCH_PACK_VOLTA)
 #include "arch/volta/pf_flash_attn_volta.cuh"
+#include "arch/volta/pf_gdn_wy2_volta.cuh"
 #endif
 #if defined(CX_ARCH_PACK_TURING)
 #include "arch/turing/pf_attn_gdn_sm75.h"
@@ -3964,6 +3965,19 @@ void pf_launch_gdn_gch_tpep(bool use_gch6, dim3 grid, cudaStream_t s,
                             float* gdn_state_bak, bool allow_ch64, unsigned force_ov) {
   int dev = 0; if (cudaGetDevice(&dev) == cudaSuccess) pf_tpep_cublas_invalidate_x(dev);
   ProfScope ps(2, "gdn_gch6_tpep", s);
+#if defined(CX_ARCH_PACK_VOLTA)
+  if (use_gch6 && max_group_rows > 0 && grid.y > 0) {
+    const int cc = pf_tpep_dev_cc(dev);
+    if (vx::gpu::volta_wy2::try_launch_gdn_volta_wy2(
+            dev, cc / 10, cc % 10, static_cast<int>(grid.y), s,
+            groups, nullptr, max_group_rows, slots, p, gl,
+            conv_out, a_in, b_in, A, dt_bias, d, o_out, gch_min, flag,
+            nullptr, 0, nullptr, 0, gdn_state_bak, allow_ch64)) {
+      VX_CK(cudaGetLastError());
+      return;
+    }
+  }
+#endif
 #if defined(CX_ARCH_PACK_AMPERE)
   if (use_gch6 && max_group_rows > 0 && !pf_tpep_device_shared(dev) &&
       vx::arch::ampere_pf_ops::try_launch_gdn_ampere(

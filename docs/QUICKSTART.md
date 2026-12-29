@@ -181,7 +181,7 @@ Then invoke `./scripts/beefast ...` directly or follow the raw `vx` commands in
 - Never overclock HBM (V100 stays 877.5 MHz stock; V100S stock ~1107 MHz).
 - Keep ECC on, 200 W cap on V100, 85% chassis fans, and UnderVolta's guard/deadman
   armed when serving/benchmarking.
-- Undervolt offsets are per card (our rig: GPU0 +200 / GPU1 +100); start new
+- Undervolt offsets are per card (our rig: GPU0 +200 / GPU1 +200); start new
   cards at UnderVolta's uniform +100 floor, verify, run a 300 s hard soak, and
   back off on any anomaly. V100S undervolting is untested here.
 - 30 s install-time test temperatures are not sustained; run full 300 s soaks

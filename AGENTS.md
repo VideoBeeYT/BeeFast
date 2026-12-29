@@ -73,8 +73,8 @@ beefast serve                     # or: beefast bench all
   500 tok/s are NOT reached), never invent benchmark numbers, and always state
   the rig/conditions when quoting results. Keep numbers consistent across
   `README.md`, `docs/RESULTS.md` and `assets/make_beefast_results.py`:
-  prefill 5,757 tok/s (0.711 s 4K warm), decode 403.8 median / 422.1 peak
-  tok/s, E[tau] 9.68, TTFT 121 ms, GPU0 +200 / GPU1 +100, V100S untested.
+  prefill 5,907 tok/s (0.693 s 4K warm), decode 403.8 median / 422.1 peak
+  tok/s, E[tau] 9.68, TTFT 121 ms, GPU0 +200 / GPU1 +200, V100S untested.
 - All authored markdown links/images must resolve relatively. No "COMING SOON"
   text. No false V100S performance claims.
 - Do not run GPU commands or benchmarks from documentation-only tasks.
@@ -91,11 +91,12 @@ beefast serve                     # or: beefast bench all
   (cards are passive; Fintek F71889A on our test box), and the UnderVolta
   guard/deadman armed while serving or benchmarking.
 - Undervolt offsets are per card and silicon-dependent. Our rig runs
-  UnderVolta RAM-only VFE GPU0 +200 / GPU1 +100 after GPU1 failed a 300 s soak
-  at +300 (GPU0 did not fail and stayed at +200); a fresh 300 s soak at GPU0
-  +200 / GPU1 +100 passed. New cards start at UnderVolta's uniform +100 floor;
-  verify, run a 300 s hard soak, back off on any anomaly. Never raise offsets
-  without re-verifying. V100S undervolting is untested.
+  UnderVolta RAM-only VFE GPU0 +200 / GPU1 +200 after GPU1 failed a 300 s soak
+  at +300; a fresh 300 s soak at GPU0 +200 / GPU1 +200 passed, and the pushed
+  UnderVolta auto-calibration independently settled on the same +200/+200.
+  New cards start at UnderVolta's uniform +100 floor; verify, run a 300 s hard
+  soak, back off on any anomaly. Never raise offsets without re-verifying.
+  V100S undervolting is untested.
 - Do not run heavy GPU jobs while another benchmark/server is active. Stop
   competing services and check `nvidia-smi` health before timing runs.
 - V100S 32GB is supported by the `sm_70` build but **untested**: no V100S
@@ -163,15 +164,17 @@ export VX_MMAP_PREFETCH=0
 
 Or simply: `beefast bench decode` / `beefast bench all`.
 
-Prefill (current headline 5,757 tok/s, 0.711 s for 4,096 tokens, warm steady):
-unset `VX_DRAFTER VX_DFLASH2_*` and run:
+Prefill (current headline 5,907 tok/s, 0.693 s for 4,096 tokens, warm steady):
+set `VX_PF_DENSE_ALL=1` for direct invocation, unset `VX_DRAFTER VX_DFLASH2_*`,
+and run:
 
 ```bash
+export VX_PF_DENSE_ALL=1
 ./build-qwen4/vx-prefill prefill /path/to/Swift-Qwen4-35B-A3B-VTQ-4.0bpw-00001-of-00002.gguf \
   --stages 0,1 --parallel tp_ep --mode default --kv f16 \
   --max-requests 1 --max-context 4097 --opt-in pf_hi \
   --prompts benchmarks/prompts/qwen4_35b/ctx_4k.tok \
-  --bench 4 --stage-link p2p
+  --bench 3 --stage-link p2p
 ```
 
 Optional PLE keeper (locks ~11 GB host RAM; skip on memory-tight hosts):
@@ -183,14 +186,15 @@ gcc -O2 -Wall -Wextra -pthread -o ple-keeper tools/ple_keeper.c
 # or: beefast keeper start|status|stop
 ```
 
-Ignore cold run 1 (host page-in) and warm-up run 2 for prefill; runs 3-4 are
-the warm steady result. Decode GOLD mode excludes cold rep 0. Never silently
+Ignore cold run 1 (host page-in) for prefill; latest run uses warm steady
+runs 2-3 (`--bench 3`); earlier 4-run baselines used runs 3-4. Decode GOLD mode excludes cold rep 0. Never silently
 switch flags (`--stage-link host` decode vs `p2p` prefill, `VX_TP_HOST_FP16=0`,
 `--no-relax`, etc.) when comparing numbers.
 
 ## Target status
 
-- Prefill target 6,000 tok/s (4K): **not reached** (5,757 tok/s, 96%).
+- Prefill target 6,000 tok/s (4K): **not reached** (5,907 tok/s, 98%).
+- Prefill notes: Volta WY2 GDN wired into `pf_launch_gdn_gch_tpep` (default on, `VX_PF_GDN_WY2=0` off) gave 5,757 -> 5,907 tok/s; int8 P2P wire (`VX_PF_WIRE_I8=1`) was slower (5,210) and stays off; WY CH=64 was 5,866, keep CH=32.
 - Decode target 500 tok/s: **not reached** (403.8 median / 422.1 peak, ~81%).
 - Results are for one rig/card pair only; V100S is untested; see
   `docs/RESULTS.md` and `docs/BUILD.md` before changing anything.

@@ -13,7 +13,7 @@
 
 | Workload | BeeFast result | Target | Status |
 | --- | ---: | ---: | --- |
-| Prefill, 4,096-token prompt (warm steady) | **5,757 tok/s** (0.711 s) | 6,000 tok/s | 96% of target, not reached |
+| Prefill, 4,096-token prompt (warm steady) | **5,907 tok/s** (0.693 s) | 6,000 tok/s | 98% of target, not reached |
 | Context | **256K tokens** (`--ctx 262144`) | 1M model max | F16 KV (~4.4 GB budget) fits on 2x V100-16GB; verified `max_context=262144` serving |
 | Decode, code prompt, 256 tokens, greedy T=0 | **403.8 tok/s median / 422.1 tok/s peak** | 500 tok/s | ~81% / 84% of target, not reached |
 | Decode speculation | **E[tau] 9.68** (765 tokens / 79 windows) | - | mean accepted window length |
@@ -103,11 +103,12 @@ optimizations for the Qwen4 VTQ path:
 - **Keep ECC on, 200 W cap (V100) and 85% chassis fans** (V100/V100S cards are
   passive, no onboard fans). Keep the UnderVolta guard/deadman armed.
 - **Undervolt is separate and card-specific.** Our rig runs UnderVolta RAM-only
-  VFE offsets GPU0 +200 / GPU1 +100 after GPU1 failed a 300 s soak at +300
-  (GPU0 stayed at +200); a fresh 300 s soak at +200/+100 passed. Start other
-  cards at the uniform +100 floor, verify, run a 300 s hard soak, and back off
-  on any anomaly. Never blindly copy our offsets. See
-  [UnderVolta](https://github.com/VideoBeeYT/UnderVolta).
+  VFE offsets GPU0 +200 / GPU1 +200. GPU1 failed a 300 s soak at +300; a
+  fresh 300 s soak at +200/+200 passed (STRESS OK, 0 ECC/Xid/memory errors,
+  hashes identical), and UnderVolta's own auto-calibration settles on the same
+  +200/+200 offsets. Start other cards at the uniform +100 floor, verify, run a
+  300 s hard soak, and back off on any anomaly. Never blindly copy our offsets.
+  See [UnderVolta](https://github.com/VideoBeeYT/UnderVolta).
 - **No warranty / hardware safety:** experimental research software; you are
   responsible for your hardware, cooling, power and configuration. The BeeFast
   authors are not responsible for hardware damage or data loss. Validate

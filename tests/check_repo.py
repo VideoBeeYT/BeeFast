@@ -540,7 +540,7 @@ def test_results_consistency():
     gen_path = ROOT / "assets" / "make_beefast_results.py"
     gen = norm(read_text(gen_path)) if gen_path.is_file() else ""
 
-    common_required = ["5,757", "0.711", "403.8", "422.1", "9.68", "121 ms",
+    common_required = ["5,907", "0.693", "403.8", "422.1", "9.68", "121 ms",
                        "6,000", "500", "+200", "+100"]
     for label, text in (("README.md", readme), ("docs/RESULTS.md", results)):
         for token in common_required:
@@ -549,9 +549,9 @@ def test_results_consistency():
                 "not yet reached" in text.lower())
         R.check("%s states V100S is untested" % label,
                 "v100s" in text.lower() and "untested" in text.lower())
-        R.check("%s has GPU0 +200 / GPU1 +100 offsets" % label,
-                "gpu0 +200" in text.lower() and "gpu1 +100" in text.lower())
-    for token in ("5,757", "0.711", "403.8", "422.1", "9.68", "121 ms", "+200", "+100", "6,000", "500"):
+        R.check("%s has GPU0 +200 / GPU1 +200 offsets" % label,
+                "gpu0 +200" in text.lower() and "gpu1 +200" in text.lower())
+    for token in ("5,907", "0.693", "403.8", "422.1", "9.68", "121 ms", "+200", "6,000", "500"):
         R.check("image generator has results token %r" % token, token in gen)
     R.check("image generator labels targets as targets",
             "target 6,000" in gen.lower() and "target 500" in gen.lower())

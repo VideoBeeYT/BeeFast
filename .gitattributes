@@ -1,7 +1,7 @@
 # Normalize text files to LF in the repository and on checkout.
 * text=auto eol=lf
 
-# Explicit LF for documentation and scripts.
+# Explicit LF for documentation, scripts, build files and CI config.
 *.md text eol=lf
 *.txt text eol=lf
 *.sh text eol=lf
@@ -12,9 +12,15 @@
 *.cuh text eol=lf
 *.cu text eol=lf
 *.cmake text eol=lf
+CMakeLists.txt text eol=lf
+CMakePresets.json text eol=lf
+Makefile text eol=lf
 *.json text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
+*.toml text eol=lf
+*.cfg text eol=lf
+*.ini text eol=lf
 benchmarks/prompts/** text eol=lf
 
 # Binary assets and data.
@@ -22,8 +28,11 @@ benchmarks/prompts/** text eol=lf
 *.gif binary
 *.jpg binary
 *.jpeg binary
+*.ico binary
 *.bin binary
+*.rom binary
 *.gguf binary
+*.safetensors binary
 *.so binary
 *.dll binary
 *.exe binary

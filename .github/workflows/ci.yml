@@ -1,0 +1,58 @@
+name: repo-checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: repo-checks-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  offline-repo-checks:
+    name: Offline repo checks (Ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Show tools
+        run: |
+          python3 --version
+          bash --version | head -n 1
+
+      # No CUDA build here: standard GitHub runners have no Tesla V100 GPU.
+      - name: Shell syntax checks
+        run: |
+          bash -n install.sh
+          for f in scripts/beefast* tests/*.sh; do
+            [ -e "$f" ] || continue
+            case "$f" in
+              *.py) continue ;;
+            esac
+            if head -n 1 "$f" | grep -q python; then
+              continue
+            fi
+            bash -n "$f"
+          done
+
+      - name: Python helper compile
+        run: |
+          python3 -m py_compile tests/check_repo.py
+          for f in assets/*.py scripts/beefast*.py; do
+            [ -e "$f" ] || continue
+            python3 -m py_compile "$f"
+          done
+
+      - name: Offline repository checks
+        run: bash tests/check_repo.sh

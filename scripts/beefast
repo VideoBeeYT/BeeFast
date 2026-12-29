@@ -1,0 +1,2707 @@
+#!/usr/bin/env python3
+"""BeeFast command line helper.
+
+Easy launcher and health checks for the BeeFast Qwen4 engine on V100
+(sm_70) rigs. Only the Python standard library is required.
+
+Subcommands:
+  doctor   check GPUs, driver, binary, model, drafter, keeper, port
+  serve    start the OpenAI-compatible server
+  bench    run tuned decode / prefill / all benchmarks
+  keeper   manage the optional PLE page-cache keeper (start|stop|status)
+  fetch    download model and drafter from Hugging Face
+  config   show or update ~/.config/beefast/config
+  stop     stop the keeper (and any recorded serve process)
+  logs     show log locations / tail recent logs
+  edit-config  open the config file in $EDITOR
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as _dt
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+CLI_VERSION = "0.1.0"
+
+MODEL_SHARD1_DEFAULT = "Swift-Qwen4-35B-A3B-VTQ-4.0bpw-00001-of-00002.gguf"
+MODEL_SHARD2_DEFAULT = "Swift-Qwen4-35B-A3B-VTQ-4.0bpw-00002-of-00002.gguf"
+EXPECTED_SHARD1_SIZE = 17948156768
+EXPECTED_SHARD2_SIZE = 11520258272
+EXPECTED_SHARD1_SHA256 = "9b78686058947b8efb46922f3716120eee8efcdb84701cd17bcce664348557b6"
+EXPECTED_SHARD2_SHA256 = "7cac1c77e479dbdfd2d4dfc56ac7fea7832963ea06b588ef0e0e74bcf686c3fb"
+DRAFTER_VOCAB_NAME = "qwen4_ko_vocab64k_ids.txt"
+
+HF_MODEL_REPO_DEFAULT = "Lithreal/Qwen4-35B-A3B-SWFT-VTQ"
+HF_MODEL_SUBDIR_DEFAULT = "Swift-Qwen4-35B-A3B-VTQ-4.0bpw-upstream-vtq11"
+HF_DRAFTER_REPO_DEFAULT = "karwin7664/Qwen4-35B-A3B-KO-DFlash2-B16"
+HF_ENDPOINT_DEFAULT = "https://huggingface.co"
+
+DRAFTER_WANTED_FILES = [
+    "config.json",
+    "model.safetensors",
+    "qwen4_ko_vocab64k_ids.txt",
+    "qwen4_enko_vocab128k_ids.txt",
+    "SHA256SUMS.txt",
+]
+DRAFTER_KNOWN_SHA256 = {
+    "config.json": "4221f30e248f006925cc04748b24d13fddab1d624e360403994b3e8ca59e1844",
+    "model.safetensors": "bb27f97d6f3754479c947aefbfe2e17149b26e7fd4d493ea3a1241465730733e",
+    "qwen4_ko_vocab64k_ids.txt": "895c1dd706f2fec195be2d6953e9c3f9f1b106b495036c1bf03023a1b1ffb25e",
+    "qwen4_enko_vocab128k_ids.txt": "096955aa073f52bfc4a0b2277ca9c8d7f8c472a165cb6a77c29a8377772838f4",
+}
+
+CONFIG_KEYS = [
+    "BEEFAST_REPO",
+    "BEEFAST_BIN",
+    "BEEFAST_KEEPER_BIN",
+    "BEEFAST_ASSETS_DIR",
+    "BEEFAST_MODEL_DIR",
+    "BEEFAST_MODEL",
+    "BEEFAST_MODEL_SHARD2",
+    "BEEFAST_DRAFTER_DIR",
+    "BEEFAST_DRAFTER_VOCAB",
+    "BEEFAST_HOST",
+    "BEEFAST_PORT",
+    "BEEFAST_CTX",
+    "BEEFAST_STATE_DIR",
+    "BEEFAST_LOG_DIR",
+]
+
+CFG_HEADER = """# BeeFast configuration (shell-compatible KEY=VALUE lines).
+# Written by ./install.sh or 'beefast config --write'.
+# Environment variables of the same name override values in this file.
+"""
+
+PROMPT_REL = Path("benchmarks/prompts/qwen4_35b/sparkdash/code_c1.json")
+PREFILL_PROMPT_REL = Path("benchmarks/prompts/qwen4_35b/ctx_4k.tok")
+
+
+class CliError(Exception):
+    """User-facing error with a clean message."""
+
+
+def out(msg=""):
+    print(msg, flush=True)
+
+
+def err(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+def truthy_env(name):
+    v = os.environ.get(name, "")
+    return v.strip().lower() in ("1", "true", "yes", "on")
+
+
+def dry_run_enabled(args=None):
+    if getattr(args, "dry_run", False):
+        return True
+    return truthy_env("BEEFAST_DRY_RUN") or truthy_env("BEEFAST_MOCK")
+
+
+def no_gpu_enabled(args=None):
+    if getattr(args, "no_gpu", False):
+        return True
+    return truthy_env("BEEFAST_NO_GPU") or truthy_env("BEEFAST_MOCK")
+
+
+def script_repo_root():
+    try:
+        return Path(__file__).resolve().parent.parent
+    except Exception:
+        return Path.cwd()
+
+
+def default_config_path():
+    env = os.environ.get("BEEFAST_CONFIG")
+    if env:
+        return Path(env).expanduser()
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".config"
+    return base / "beefast" / "config"
+
+
+def default_state_dir():
+    xdg = os.environ.get("XDG_STATE_HOME")
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".local" / "state"
+    return base / "beefast"
+
+
+def parse_kv_text(text):
+    vals = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].lstrip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", key):
+            continue
+        val = val.strip()
+        try:
+            toks = shlex.split(val)
+            if not toks:
+                val = ""
+            elif len(toks) == 1:
+                val = toks[0]
+            else:
+                val = " ".join(toks)
+        except ValueError:
+            val = val.strip("'\"")
+        vals[key] = val
+    return vals
+
+
+def read_kv_file(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return parse_kv_text(f.read())
+    except FileNotFoundError:
+        return {}
+
+
+def load_config(config_path=None):
+    script_repo = script_repo_root()
+    cfg_path = Path(config_path).expanduser() if config_path else default_config_path()
+    raw = read_kv_file(cfg_path) if cfg_path.is_file() else {}
+
+    if os.environ.get("BEEFAST_REPO"):
+        repo = Path(os.environ["BEEFAST_REPO"]).expanduser()
+    elif (script_repo / "CMakePresets.json").is_file():
+        repo = script_repo
+    elif raw.get("BEEFAST_REPO"):
+        repo = Path(raw["BEEFAST_REPO"]).expanduser()
+    else:
+        repo = script_repo
+
+    state_default = default_state_dir()
+    defaults = {
+        "BEEFAST_REPO": str(repo),
+        "BEEFAST_BIN": str(repo / "build-qwen4" / "vx"),
+        "BEEFAST_KEEPER_BIN": str(repo / "build-qwen4" / "ple-keeper"),
+        "BEEFAST_ASSETS_DIR": str(repo / "assets"),
+        "BEEFAST_MODEL_DIR": str(Path.home() / "models" / "beefast"),
+        "BEEFAST_MODEL": "",
+        "BEEFAST_MODEL_SHARD2": "",
+        "BEEFAST_DRAFTER_DIR": "",
+        "BEEFAST_DRAFTER_VOCAB": "",
+        "BEEFAST_HOST": "127.0.0.1",
+        "BEEFAST_PORT": "8094",
+        "BEEFAST_CTX": "4096",
+        "BEEFAST_STATE_DIR": str(state_default),
+        "BEEFAST_LOG_DIR": "",
+    }
+    cfg = dict(defaults)
+    for key in CONFIG_KEYS:
+        if key == "BEEFAST_REPO":
+            continue
+        if raw.get(key):
+            cfg[key] = raw[key]
+    # Environment overrides (non-empty).
+    for key in CONFIG_KEYS:
+        env_val = os.environ.get(key, "")
+        if env_val != "":
+            cfg[key] = env_val
+    # State dir env can come from XDG default already; expand all paths.
+    for key in ("BEEFAST_REPO", "BEEFAST_BIN", "BEEFAST_KEEPER_BIN", "BEEFAST_ASSETS_DIR",
+                "BEEFAST_MODEL_DIR", "BEEFAST_MODEL", "BEEFAST_MODEL_SHARD2",
+                "BEEFAST_DRAFTER_DIR", "BEEFAST_DRAFTER_VOCAB", "BEEFAST_STATE_DIR",
+                "BEEFAST_LOG_DIR"):
+        if cfg.get(key):
+            cfg[key] = str(Path(cfg[key]).expanduser())
+    if not cfg.get("BEEFAST_LOG_DIR"):
+        cfg["BEEFAST_LOG_DIR"] = str(Path(cfg["BEEFAST_STATE_DIR"]) / "logs")
+    cfg["_CONFIG_PATH"] = str(cfg_path)
+    return cfg
+
+
+def save_config(cfg_path, cfg):
+    path = Path(cfg_path).expanduser()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [CFG_HEADER.rstrip("\n")]
+    for key in CONFIG_KEYS:
+        val = cfg.get(key, "")
+        if key == "BEEFAST_LOG_DIR" and not val:
+            val = str(Path(cfg["BEEFAST_STATE_DIR"]) / "logs")
+        quoted = shlex.quote(str(val)) if str(val) != "" else ""
+        lines.append("%s=%s" % (key, quoted))
+    text = "\n".join(lines) + "\n"
+    old = None
+    if path.is_file():
+        try:
+            old = path.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            old = None
+    if old == text:
+        return path, False
+    if old is not None:
+        backup = path.with_name(path.name + ".bak")
+        try:
+            shutil.copyfile(path, backup)
+        except Exception:
+            pass
+    tmp = path.with_name(path.name + ".tmp.%d" % os.getpid())
+    with open(tmp, "w", encoding="ascii", newline="\n") as f:
+        f.write(text)
+    os.replace(tmp, path)
+    return path, True
+
+
+def fmt_size(n):
+    try:
+        n = float(n)
+    except Exception:
+        return "?"
+    if n >= 1e9:
+        return "%.2f GB" % (n / 1e9)
+    if n >= 1e6:
+        return "%.1f MB" % (n / 1e6)
+    if n >= 1e3:
+        return "%.1f KB" % (n / 1e3)
+    return "%d B" % int(n)
+
+
+def human_int(n):
+    try:
+        return "{:,}".format(int(n))
+    except Exception:
+        return str(n)
+
+
+def path_inside(child, parent):
+    try:
+        c = Path(child).resolve()
+        p = Path(parent).resolve()
+        os.path.commonpath([str(c), str(p)])
+        return os.path.commonpath([str(c), str(p)]) == str(p)
+    except Exception:
+        return False
+
+
+def read_json(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def tail_text(path, lines=20):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            data = f.readlines()
+        return "".join(data[-lines:])
+    except Exception:
+        return ""
+
+
+def run_capture(cmd, timeout=15, env=None):
+    try:
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           timeout=timeout, env=env, text=True, errors="replace")
+        return p.returncode, p.stdout, p.stderr
+    except FileNotFoundError:
+        return 127, "", "command not found: %s" % cmd[0]
+    except subprocess.TimeoutExpired:
+        return 124, "", "timeout after %ss: %s" % (timeout, " ".join(cmd[:2]))
+    except Exception as e:
+        return 126, "", str(e)
+
+
+def state_paths(cfg):
+    state = Path(cfg["BEEFAST_STATE_DIR"])
+    return {
+        "state": state,
+        "logs": Path(cfg["BEEFAST_LOG_DIR"]),
+        "bench": state / "bench",
+        "ple_json": state / "ple.json",
+        "keeper_pid": state / "keeper.pid",
+        "keeper_meta": state / "keeper.json",
+        "keeper_log": Path(cfg["BEEFAST_LOG_DIR"]) / "ple-keeper.log",
+        "serve_pid": state / "serve.pid",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Detection helpers
+# ---------------------------------------------------------------------------
+
+def iter_model_candidates(dirs, max_depth=4):
+    seen = set()
+    for d in dirs:
+        if not d:
+            continue
+        base = Path(d).expanduser()
+        try:
+            if not base.is_dir():
+                continue
+            base = base.resolve()
+        except Exception:
+            continue
+        if str(base) in seen:
+            continue
+        seen.add(str(base))
+        base_depth = len(base.parts)
+        results = []
+        for root, dirs_, files in os.walk(str(base), followlinks=False):
+            rp = Path(root)
+            depth = len(rp.parts) - base_depth
+            if depth >= max_depth:
+                dirs_[:] = []
+            dirs_[:] = sorted([x for x in dirs_ if not x.startswith(".")])
+            for fn in sorted(files):
+                if fn.startswith("."):
+                    continue
+                low = fn.lower()
+                if low.endswith(".gguf") and "00001-of-" in low:
+                    results.append(rp / fn)
+            if len(results) > 64:
+                break
+        # Prefer expected Swift upstream-vtq11 4.0bpw file, then exact known size.
+        def score(p):
+            s = 0
+            name = p.name.lower()
+            sp = str(p).lower()
+            if "swift-qwen4" in name:
+                s += 4
+            if "4.0bpw" in name:
+                s += 2
+            if "upstream-vtq11" in sp:
+                s += 2
+            try:
+                if p.stat().st_size == EXPECTED_SHARD1_SIZE:
+                    s += 8
+            except OSError:
+                pass
+            return (-s, sp)
+        for cand in sorted(results, key=score):
+            try:
+                yield cand
+            except Exception:
+                continue
+
+
+def sibling_shard2(shard1):
+    name = shard1.name
+    cand = None
+    if "00001-of-00002" in name:
+        cand = shard1.with_name(name.replace("00001-of-00002", "00002-of-00002"))
+    elif "00001-of-" in name:
+        cand = shard1.with_name(name.replace("00001-of-", "00002-of-"))
+    if cand is not None and cand.is_file():
+        return cand
+    return None
+
+
+def model_search_dirs(cfg, extra_dirs=None):
+    dirs = []
+    if extra_dirs:
+        dirs.extend(extra_dirs)
+    if cfg.get("BEEFAST_MODEL_DIR"):
+        dirs.append(cfg["BEEFAST_MODEL_DIR"])
+    env_dirs = os.environ.get("BEEFAST_MODEL_SEARCH_DIRS", "")
+    if env_dirs:
+        dirs.extend([x for x in env_dirs.split(os.pathsep) if x])
+    home = Path.home()
+    dirs.extend([
+        home / "models" / "beefast",
+        home / "models" / "swift-vtq4-vtq11",
+        home / "models",
+    ])
+    # unique preserving order
+    out_dirs = []
+    seen = set()
+    for d in dirs:
+        try:
+            key = str(Path(d).expanduser())
+        except Exception:
+            continue
+        if key not in seen:
+            seen.add(key)
+            out_dirs.append(key)
+    return out_dirs
+
+
+def find_model_pair(cfg, extra_dirs=None, configured=True, only_extra=False):
+    """Return (shard1, shard2) existing paths or (None, None)."""
+    if configured and not only_extra:
+        m = cfg.get("BEEFAST_MODEL", "")
+        if m:
+            p = Path(m).expanduser()
+            if p.is_file():
+                s2 = None
+                s2_cfg = cfg.get("BEEFAST_MODEL_SHARD2", "")
+                if s2_cfg and Path(s2_cfg).expanduser().is_file():
+                    s2 = Path(s2_cfg).expanduser()
+                else:
+                    s2 = sibling_shard2(p)
+                if s2 is not None:
+                    return p, s2
+                # Keep looking for a complete pair, remember configured p.
+    if only_extra:
+        dirs = list(extra_dirs or [])
+    else:
+        dirs = model_search_dirs(cfg, extra_dirs)
+    for cand in iter_model_candidates(dirs):
+        s2 = sibling_shard2(cand)
+        if s2 is not None:
+            return cand, s2
+    # Configured shard1 without shard2: report it so doctor can explain.
+    if configured and not only_extra:
+        m = cfg.get("BEEFAST_MODEL", "")
+        if m and Path(m).expanduser().is_file():
+            return Path(m).expanduser(), None
+    return None, None
+
+
+def drafter_valid_dir(d):
+    if not d:
+        return False
+    p = Path(d).expanduser()
+    try:
+        if not p.is_dir():
+            return False
+        names = [c.name for c in p.iterdir() if c.is_file()]
+    except Exception:
+        return False
+    has_config = "config.json" in names
+    has_safetensors = any(n.lower().endswith(".safetensors") for n in names)
+    has_named_gguf = any(n.lower().endswith(".gguf") and
+                         ("dflash" in n.lower() or "draft" in n.lower()) for n in names)
+    if has_named_gguf:
+        return True
+    if has_config and has_safetensors:
+        return True
+    return False
+
+
+def drafter_search_dirs(cfg, model_shard1=None, extra_dirs=None):
+    dirs = []
+    if extra_dirs:
+        dirs.extend(extra_dirs)
+    if cfg.get("BEEFAST_DRAFTER_DIR"):
+        dirs.append(cfg["BEEFAST_DRAFTER_DIR"])
+    model_dir = cfg.get("BEEFAST_MODEL_DIR") or ""
+    if model_dir:
+        dirs.append(str(Path(model_dir) / "dflash2_qwen4"))
+    if model_shard1:
+        try:
+            parent = Path(model_shard1).parent
+            dirs.append(str(parent / "dflash2_qwen4"))
+            dirs.append(str(parent.parent / "dflash2_qwen4"))
+        except Exception:
+            pass
+    home = Path.home()
+    dirs.extend([
+        home / "models" / "beefast" / "dflash2_qwen4",
+        home / "models" / "dflash2_qwen4",
+        home / "models" / "beefast",
+        home / "models",
+    ])
+    out_dirs = []
+    seen = set()
+    for d in dirs:
+        try:
+            key = str(Path(d).expanduser())
+        except Exception:
+            continue
+        if key not in seen:
+            seen.add(key)
+            out_dirs.append(key)
+    return out_dirs
+
+
+def find_drafter(cfg, model_shard1=None, extra_dirs=None, configured=True):
+    """Return (drafter_dir, vocab_path) or (None, None)."""
+    if configured:
+        d = cfg.get("BEEFAST_DRAFTER_DIR", "")
+        if d and drafter_valid_dir(d):
+            dd = Path(d).expanduser()
+            v = resolve_vocab(cfg, dd, use_config=True)
+            return dd, v
+    cand_dirs = []
+    for d in drafter_search_dirs(cfg, model_shard1, extra_dirs):
+        base = Path(d)
+        if not base.is_dir():
+            continue
+        # Direct hit: the directory itself is a drafter folder.
+        if drafter_valid_dir(base):
+            cand_dirs.append(base)
+        # Otherwise scan immediate and shallow children for drafter folders.
+        try:
+            for child in sorted(base.iterdir()):
+                if child.is_dir() and not child.name.startswith("."):
+                    if drafter_valid_dir(child) and ("dflash" in child.name.lower() or "drafter" in child.name.lower()
+                                                     or (child / "config.json").is_file()):
+                        cand_dirs.append(child)
+        except Exception:
+            pass
+    # Deduplicate preserving preference order.
+    uniq = []
+    seen = set()
+    for d in cand_dirs:
+        try:
+            key = str(d.resolve())
+        except Exception:
+            key = str(d)
+        if key not in seen:
+            seen.add(key)
+            uniq.append(d)
+    for d in uniq:
+        return d, resolve_vocab(cfg, d, use_config=True)
+    return None, None
+
+
+def resolve_vocab(cfg, drafter_dir, use_config=True):
+    if drafter_dir:
+        p = Path(drafter_dir) / DRAFTER_VOCAB_NAME
+        if p.is_file():
+            return p
+        p2 = Path(drafter_dir) / "qwen4_enko_vocab128k_ids.txt"
+        if p2.is_file():
+            return p2
+    if use_config:
+        v = cfg.get("BEEFAST_DRAFTER_VOCAB", "")
+        if v and Path(v).expanduser().is_file():
+            return Path(v).expanduser()
+    repo_assets = Path(cfg.get("BEEFAST_ASSETS_DIR", "")) / DRAFTER_VOCAB_NAME
+    if repo_assets.is_file():
+        return repo_assets
+    return None
+
+
+def resolve_paths(cfg):
+    model, shard2 = find_model_pair(cfg, configured=True)
+    drafter, vocab = find_drafter(cfg, model_shard1=model, configured=True)
+    return {"model": model, "shard2": shard2, "drafter": drafter, "vocab": vocab}
+
+
+# ---------------------------------------------------------------------------
+# Keeper helpers
+# ---------------------------------------------------------------------------
+
+def pid_alive(pid):
+    try:
+        pid = int(pid)
+    except Exception:
+        return False
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    except OSError:
+        return False
+    # On Linux, detect zombies.
+    stat_path = Path("/proc/%d/stat" % pid)
+    try:
+        if stat_path.is_file():
+            txt = stat_path.read_text(encoding="utf-8", errors="replace")
+            rparen = txt.rfind(")")
+            if rparen >= 0:
+                rest = txt[rparen + 1:].strip().split()
+                if rest and rest[0] == "Z":
+                    return False
+    except Exception:
+        pass
+    return True
+
+
+def read_keeper_meta(cfg):
+    p = state_paths(cfg)
+    meta = read_json(p["keeper_meta"]) or {}
+    pid = None
+    try:
+        if meta.get("pid"):
+            pid = int(meta["pid"])
+    except Exception:
+        pid = None
+    if not pid and p["keeper_pid"].is_file():
+        try:
+            pid = int(p["keeper_pid"].read_text(encoding="utf-8").strip())
+        except Exception:
+            pid = None
+    return meta, pid
+
+
+def keeper_status_data(cfg):
+    p = state_paths(cfg)
+    meta, pid = read_keeper_meta(cfg)
+    alive = bool(pid) and pid_alive(pid)
+    ple = read_json(p["ple_json"]) if alive else None
+    if ple is None and p["ple_json"].is_file():
+        stale = read_json(p["ple_json"])
+    else:
+        stale = None
+    bin_path = Path(cfg["BEEFAST_KEEPER_BIN"])
+    model, shard2 = find_model_pair(cfg, configured=True)
+    data = {
+        "running": alive,
+        "pid": pid if alive else None,
+        "meta": meta if alive else {},
+        "status": ple if alive else None,
+        "stale_status": stale if not alive else None,
+        "binary": str(bin_path),
+        "binary_exists": bin_path.is_file() and os.access(str(bin_path), os.X_OK),
+        "shard2": str(shard2) if shard2 else None,
+        "paths": {k: str(v) for k, v in p.items()},
+    }
+    return data
+
+
+def keeper_status_line(data):
+    if not data["running"]:
+        return "not running"
+    st = data.get("status") or {}
+    pct = st.get("resident_pct")
+    locked = st.get("locked")
+    parts = ["pid %s" % data.get("pid")]
+    if locked is True:
+        parts.append("locked")
+    elif locked is False:
+        parts.append("not locked")
+    else:
+        parts.append("warming")
+    if isinstance(pct, (int, float)):
+        parts.append("%.1f%% resident" % pct)
+    if st.get("size_bytes"):
+        parts.append(fmt_size(st["size_bytes"]))
+    return ", ".join(parts)
+
+
+def keeper_ready(data, allow_nolock=False):
+    if not data.get("running"):
+        return False
+    st = data.get("status")
+    if not isinstance(st, dict):
+        return False
+    try:
+        pct = float(st.get("resident_pct", 0.0))
+    except Exception:
+        pct = 0.0
+    locked = bool(st.get("locked"))
+    if pct < 98.0:
+        return False
+    if allow_nolock:
+        return True
+    return locked
+
+
+def keeper_lock_wrapper(quiet=False):
+    """Return (wrapper_list, sudo_bool) that raises memlock, or raise CliError."""
+    prlimit = shutil.which("prlimit")
+    if prlimit:
+        rc, _, _ = run_capture([prlimit, "--memlock=unlimited:unlimited", "--", "true"], timeout=5)
+        if rc == 0:
+            return [prlimit, "--memlock=unlimited:unlimited", "--"], False
+    else:
+        rc = 1
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        if prlimit:
+            return [prlimit, "--memlock=unlimited:unlimited", "--"], False
+        bash = shutil.which("bash") or "/bin/bash"
+        return [bash, "-c", 'ulimit -l unlimited; exec "$@"', "beefast-keeper"], False
+    sudo = shutil.which("sudo")
+    if sudo:
+        rc_sudo, _, _ = run_capture([sudo, "-n", "true"], timeout=5)
+        if rc_sudo != 0 and sys.stdin.isatty():
+            # Ask once for the sudo password in the foreground.
+            try:
+                out("PLE keeper needs a temporary sudo to raise the memlock limit.")
+                r = subprocess.run([sudo, "-v"])
+                rc_sudo = r.returncode
+            except Exception:
+                rc_sudo = 1
+        if rc_sudo == 0:
+            if prlimit:
+                return [sudo, "-n", prlimit, "--memlock=unlimited:unlimited", "--"], True
+            bash = shutil.which("bash") or "/bin/bash"
+            return [sudo, "-n", bash, "-c", 'ulimit -l unlimited; exec "$@"', "beefast-keeper"], True
+    raise CliError(
+        "cannot raise the memlock limit to lock the 11.5 GB PLE table (needs root or CAP_IPC_LOCK).\n"
+        "  Options:\n"
+        "    sudo %s keeper start\n"
+        "    %s keeper start --no-mlock   (warms pages only; does not lock them)"
+        % (Path(sys.argv[0]).name, Path(sys.argv[0]).name)
+    )
+
+
+def cleanup_keeper_files(cfg):
+    p = state_paths(cfg)
+    for key in ("keeper_pid", "keeper_meta", "ple_json"):
+        try:
+            Path(p[key]).unlink()
+        except FileNotFoundError:
+            pass
+        except Exception:
+            pass
+
+
+def print_memory_warning(cfg, shard2, no_mlock=False):
+    size = 0
+    try:
+        size = Path(shard2).stat().st_size
+    except Exception:
+        pass
+    total = None
+    try:
+        mi = Path("/proc/meminfo").read_text(encoding="utf-8", errors="replace")
+        m = re.search(r"^MemTotal:\s+(\d+)\s+kB", mi, re.M)
+        if m:
+            total = int(m.group(1)) * 1024
+    except Exception:
+        pass
+    out("[beefast] WARNING: the PLE keeper keeps %s resident in host RAM%s." % (
+        fmt_size(size) if size else "the PLE table",
+        " (warmed page cache, not locked)" if no_mlock else " and locks it with mlock"))
+    if total:
+        out("[beefast] Host RAM: %s total. Close other large memory users before starting the keeper." % fmt_size(total))
+        if size and size > 0.65 * total:
+            out("[beefast] NOTE: the PLE table is more than 65%% of this host's RAM; the keeper can make the machine tight.")
+    else:
+        out("[beefast] Close other large memory users before starting the keeper.")
+
+
+def wait_keeper_ready(cfg, timeout=180, proc=None, allow_nolock=False, quiet=False):
+    state = state_paths(cfg)
+    deadline = time.time() + max(1, int(timeout))
+    last_msg = 0.0
+    while True:
+        data = keeper_status_data(cfg)
+        if proc is not None and proc.poll() is not None:
+            return False, "keeper exited with code %s" % proc.returncode
+        if not data["running"] and proc is None:
+            return False, "keeper is not running"
+        if keeper_ready(data, allow_nolock=allow_nolock):
+            return True, ""
+        if time.time() >= deadline:
+            return False, "timed out after %ss waiting for PLE residency" % int(timeout)
+        if not quiet and time.time() - last_msg >= 5.0:
+            meta, pid = read_keeper_meta(cfg)
+            st = data.get("status") or {}
+            pct = st.get("resident_pct")
+            if isinstance(pct, (int, float)):
+                out("[beefast] waiting for PLE keeper (pid %s): %.1f%% resident..." % (pid, pct))
+            else:
+                out("[beefast] waiting for PLE keeper (pid %s): warming %s..." % (
+                    pid, fmt_size(Path(cfg["BEEFAST_MODEL_SHARD2"]).stat().st_size)
+                    if cfg.get("BEEFAST_MODEL_SHARD2") and Path(cfg["BEEFAST_MODEL_SHARD2"]).is_file() else "PLE table"))
+            last_msg = time.time()
+        time.sleep(1.0)
+
+
+def start_keeper(cfg, threads=8, no_mlock=False, timeout=180, wait=True, no_wait=False):
+    """Start the keeper. Returns (started_bool, message)."""
+    p = state_paths(cfg)
+    bin_path = Path(cfg["BEEFAST_KEEPER_BIN"])
+    if not bin_path.is_file():
+        raise CliError("PLE keeper binary not found: %s\n  Build it with ./install.sh or: gcc -O2 -Wall -Wextra -pthread -o %s tools/ple_keeper.c"
+                       % (bin_path, bin_path))
+    if not os.access(str(bin_path), os.X_OK):
+        raise CliError("PLE keeper binary is not executable: %s" % bin_path)
+    model, shard2 = find_model_pair(cfg, configured=True)
+    if not shard2 or not shard2.is_file():
+        raise CliError("PLE shard 2 not found. Run 'beefast doctor' or 'beefast fetch' (or set --model-dir).")
+    data = keeper_status_data(cfg)
+    if data["running"]:
+        out("[beefast] PLE keeper already running (%s)." % keeper_status_line(data))
+        if wait and not no_wait:
+            ok, why = wait_keeper_ready(cfg, timeout=timeout, allow_nolock=no_mlock)
+            if not ok:
+                raise CliError("PLE keeper is running but not ready: %s" % why)
+        return False, "already running"
+    threads = max(1, min(32, int(threads)))
+    p["state"].mkdir(parents=True, exist_ok=True)
+    p["logs"].mkdir(parents=True, exist_ok=True)
+    print_memory_warning(cfg, shard2, no_mlock=no_mlock)
+    cmd = [str(bin_path), "--path", str(shard2), "--status-file", str(p["ple_json"]),
+           "--threads", str(threads)]
+    if no_mlock:
+        cmd.append("--no-mlock")
+    wrapper = []
+    sudo_used = False
+    if not no_mlock:
+        wrapper, sudo_used = keeper_lock_wrapper()
+    full_cmd = wrapper + cmd
+    # Remove stale status files before launching.
+    for key in ("ple_json", "keeper_pid", "keeper_meta"):
+        try:
+            Path(p[key]).unlink()
+        except FileNotFoundError:
+            pass
+        except Exception:
+            pass
+    logf = open(p["keeper_log"], "ab")
+    try:
+        proc = subprocess.Popen(full_cmd, stdin=subprocess.DEVNULL, stdout=logf,
+                                stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)
+    except FileNotFoundError as e:
+        logf.close()
+        raise CliError("failed to launch PLE keeper: %s (command: %s)" % (e, " ".join(full_cmd)))
+    logf.close()
+    meta = {
+        "pid": proc.pid,
+        "pgid": proc.pid,
+        "started": time.time(),
+        "sudo": sudo_used,
+        "no_mlock": bool(no_mlock),
+        "binary": str(bin_path),
+        "shard2": str(shard2),
+        "log": str(p["keeper_log"]),
+        "threads": threads,
+    }
+    p["state"].mkdir(parents=True, exist_ok=True)
+    with open(p["keeper_meta"], "w", encoding="ascii") as f:
+        json.dump(meta, f, indent=1)
+        f.write("\n")
+    with open(p["keeper_pid"], "w", encoding="ascii") as f:
+        f.write("%d\n" % proc.pid)
+    # Catch immediate failures (bad memlock, missing file, etc.).
+    time.sleep(0.6)
+    if proc.poll() is not None:
+        tail = tail_text(p["keeper_log"], 10).strip()
+        cleanup_keeper_files(cfg)
+        raise CliError("PLE keeper exited immediately (code %s).\n%s\nLog: %s"
+                       % (proc.returncode, tail, p["keeper_log"]))
+    out("[beefast] PLE keeper started in background (pid %d, warming %s)." % (proc.pid, fmt_size(shard2.stat().st_size)))
+    out("[beefast] Log: %s" % p["keeper_log"])
+    if wait and not no_wait:
+        ok, why = wait_keeper_ready(cfg, timeout=timeout, proc=proc, allow_nolock=no_mlock)
+        if not ok:
+            cleanup_keeper_files(cfg)
+            raise CliError("PLE keeper failed to become ready: %s\nLog: %s\n%s"
+                           % (why, p["keeper_log"], tail_text(p["keeper_log"], 8).strip()))
+        data = keeper_status_data(cfg)
+        out("[beefast] PLE keeper ready: %s." % keeper_status_line(data))
+    else:
+        out("[beefast] Check progress with: beefast keeper status")
+    return True, "started"
+
+
+def stop_keeper(cfg, quiet=False):
+    p = state_paths(cfg)
+    meta, pid = read_keeper_meta(cfg)
+    if not pid or not pid_alive(pid):
+        cleanup_keeper_files(cfg)
+        if not quiet:
+            out("[beefast] PLE keeper: not running.")
+        return 0
+    pgid = pid
+    try:
+        pgid = int(meta.get("pgid") or pid)
+    except Exception:
+        pgid = pid
+    used_sudo = bool(meta.get("sudo"))
+    sudo = shutil.which("sudo")
+
+    def signal_group(sig):
+        try:
+            os.killpg(pgid, sig)
+            return True
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            if used_sudo and sudo:
+                rc, _, _ = run_capture([sudo, "-n", "kill", "-%d" % sig, "--", "-%d" % pgid], timeout=5)
+                return rc == 0
+            return False
+        except OSError:
+            try:
+                os.kill(pid, sig)
+                return True
+            except ProcessLookupError:
+                return True
+            except Exception:
+                return False
+
+    if not signal_group(signal.SIGTERM):
+        raise CliError("cannot stop PLE keeper (pid %s): permission denied. Try: sudo kill %s" % (pid, pid))
+    deadline = time.time() + 5.0
+    while time.time() < deadline and pid_alive(pid):
+        time.sleep(0.2)
+    if pid_alive(pid):
+        signal_group(signal.SIGKILL)
+        time.sleep(0.3)
+    cleanup_keeper_files(cfg)
+    if not quiet:
+        out("[beefast] PLE keeper stopped (pid %s)." % pid)
+    return 0
+
+
+def ensure_keeper_for_run(cfg, no_keeper=False, timeout=180, threads=8):
+    """Start/wait for keeper for serve/bench. Never raises; returns dict."""
+    res = {"started": False, "running": False, "ready": False, "pid": None, "message": ""}
+    if no_keeper:
+        res["message"] = "disabled by --no-keeper"
+        out("[beefast] PLE keeper: skipped (--no-keeper).")
+        return res
+    bin_path = Path(cfg["BEEFAST_KEEPER_BIN"])
+    model, shard2 = find_model_pair(cfg, configured=True)
+    if not bin_path.is_file():
+        res["message"] = "keeper binary not built"
+        out("[beefast] PLE keeper: not available (binary missing); continuing without it.")
+        return res
+    if not shard2 or not shard2.is_file():
+        res["message"] = "PLE shard 2 missing"
+        out("[beefast] PLE keeper: shard 2 missing; continuing without it.")
+        return res
+    data = keeper_status_data(cfg)
+    if data["running"]:
+        out("[beefast] PLE keeper already running (%s); waiting until ready..." % keeper_status_line(data))
+        ok, why = wait_keeper_ready(cfg, timeout=timeout)
+        if ok:
+            res.update(running=True, ready=True, pid=data.get("pid"), message="already running")
+            out("[beefast] PLE keeper ready: %s." % keeper_status_line(keeper_status_data(cfg)))
+        else:
+            res.update(running=True, ready=False, pid=data.get("pid"), message=why)
+            out("[beefast] WARNING: PLE keeper not ready (%s); continuing anyway." % why)
+        return res
+    try:
+        started, msg = start_keeper(cfg, threads=threads, timeout=timeout, wait=True)
+        data = keeper_status_data(cfg)
+        res.update(started=started, running=True, ready=keeper_ready(data), pid=data.get("pid"), message=msg)
+        return res
+    except CliError as e:
+        res["message"] = str(e)
+        out("[beefast] WARNING: could not start PLE keeper: %s" % e)
+        out("[beefast] Continuing without a locked PLE keeper (decode may be slower).")
+        return res
+
+
+# ---------------------------------------------------------------------------
+# Environment builders
+# ---------------------------------------------------------------------------
+
+def common_env(cfg):
+    env = os.environ.copy()
+    env["VX_CPU_ISA"] = "scalar"
+    env["VX_AUTO_VRAM_PLAN"] = "0"
+    env["VX_TP_HOST_FP16"] = "0"
+    env["VX_ASSETS_DIR"] = cfg["BEEFAST_ASSETS_DIR"]
+    return env
+
+
+def add_drafter_env(env, cfg, drafter, vocab, use_drafter):
+    for key in list(env.keys()):
+        if key.startswith("VX_DFLASH2_") or key == "VX_DRAFTER":
+            env.pop(key, None)
+    if use_drafter and drafter and vocab:
+        env["VX_DFLASH2_MODEL"] = str(drafter)
+        env["VX_DFLASH2_VOCAB"] = str(vocab)
+        env["VX_DFLASH2_BLOCK"] = os.environ.get("BEEFAST_DRAFTER_BLOCK", "16")
+    return env
+
+
+def env_for_serve(cfg, drafter, vocab, use_drafter):
+    env = common_env(cfg)
+    env.update({
+        "VX_VTQ_QP": "1",
+        "VX_VOLTA_VTQ_DIRECT": "1",
+        "VX_GDN_FUSE_NORM": "1",
+        "VX_QSA_ALL_FUSE": "1",
+        "VX_MMAP_PREFETCH": "0",
+        "VX_DECODE_PHASES": "1",
+    })
+    for key in ("VX_PF_MOE_ZEROSYNC", "VX_PF_FA2_DENSE", "VX_PF_FA2_SPARSE",
+                "VX_TP_P2P_SKIP_PRECHECK", "VX_PF_TIMES", "VX_TP_HOST_CPU_REDUCE",
+                "VX_PF_DENSE_ALL", "VX_PF_HI", "VX_PF_HILO"):
+        env.pop(key, None)
+    add_drafter_env(env, cfg, drafter, vocab, use_drafter)
+    return env
+
+
+def env_for_decode(cfg, drafter, vocab, use_drafter):
+    env = common_env(cfg)
+    env.update({
+        "VX_VTQ_QP": "1",
+        "VX_VOLTA_VTQ_DIRECT": "1",
+        "VX_GDN_FUSE_NORM": "1",
+        "VX_QSA_ALL_FUSE": "1",
+        "VX_DECODE_PHASES": "1",
+        "VX_MMAP_PREFETCH": "0",
+    })
+    for key in ("VX_PF_MOE_ZEROSYNC", "VX_PF_FA2_DENSE", "VX_PF_FA2_SPARSE",
+                "VX_TP_P2P_SKIP_PRECHECK", "VX_PF_TIMES", "VX_TP_HOST_CPU_REDUCE",
+                "VX_PF_DENSE_ALL", "VX_PF_HI", "VX_PF_HILO"):
+        env.pop(key, None)
+    add_drafter_env(env, cfg, drafter, vocab, use_drafter)
+    return env
+
+
+def env_for_prefill(cfg, dense_all=False):
+    env = common_env(cfg)
+    env.update({
+        "VX_PF_MOE_ZEROSYNC": "0",
+        "VX_PF_FA2_DENSE": "1",
+        "VX_PF_FA2_SPARSE": "1",
+        "VX_TP_P2P_SKIP_PRECHECK": "1",
+        "VX_TP_HOST_CPU_REDUCE": "0",
+        "VX_PF_TIMES": "1",
+    })
+    if dense_all:
+        env["VX_PF_DENSE_ALL"] = "1"
+    else:
+        env.pop("VX_PF_DENSE_ALL", None)
+    env.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+    env.setdefault("CUDA_VISIBLE_DEVICES", "0,1")
+    for key in list(env.keys()):
+        if key.startswith("VX_DFLASH2_") or key in ("VX_DRAFTER", "VX_DECODE_PHASES", "VX_GDN_FUSE_NORM",
+                                                    "VX_QSA_ALL_FUSE", "VX_VOLTA_VTQ_DIRECT"):
+            env.pop(key, None)
+    return env
+
+
+def env_summary(env):
+    keys = sorted(k for k in env if (k.startswith("VX_") or k.startswith("CUDA_"))
+                  and os.environ.get(k) != env[k])
+    removed = sorted(k for k in os.environ if (k.startswith("VX_") or k.startswith("CUDA_"))
+                     and k not in env)
+    lines = ["  %s=%s" % (k, env[k]) for k in keys]
+    lines += ["  unset %s" % k for k in removed]
+    return "\n".join(lines) if lines else "  (no environment changes)"
+
+
+def run_streaming(cmd, env=None, log_path=None, cwd=None):
+    """Run command, tee merged stdout/stderr to console and optional log file."""
+    logf = None
+    if log_path:
+        log_path = Path(log_path)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        logf = open(log_path, "w", encoding="utf-8", errors="replace")
+    try:
+        proc = subprocess.Popen(cmd, env=env, cwd=cwd, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, errors="replace",
+                                bufsize=1)
+    except FileNotFoundError:
+        if logf:
+            logf.close()
+        raise CliError("command not found: %s" % cmd[0])
+    except Exception as e:
+        if logf:
+            logf.close()
+        raise CliError("failed to run %s: %s" % (cmd[0], e))
+    try:
+        for line in proc.stdout:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            if logf:
+                logf.write(line)
+                logf.flush()
+    except KeyboardInterrupt:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=10)
+        except Exception:
+            pass
+        if logf:
+            logf.close()
+        raise
+    finally:
+        try:
+            rc = proc.wait()
+        except Exception:
+            rc = 1
+        if logf:
+            logf.close()
+    return rc
+
+
+def display_cmd(cmd, env=None, indent="  "):
+    if env is not None:
+        out("Environment additions:")
+        out(env_summary(env))
+    out("Command:")
+    out(indent + " ".join(shlex.quote(str(x)) for x in cmd))
+
+
+# ---------------------------------------------------------------------------
+# doctor
+# ---------------------------------------------------------------------------
+
+def check_gpu_checks(skip_gpu):
+    checks = []
+
+    def add(level, name, detail, hint=None):
+        checks.append({"level": level, "name": name, "detail": detail, "hint": hint})
+
+    if skip_gpu:
+        add("SKIP", "gpu", "GPU/driver checks skipped (--no-gpu / BEEFAST_NO_GPU / BEEFAST_MOCK)")
+        return checks
+    nvidia_smi = shutil.which("nvidia-smi")
+    if not nvidia_smi:
+        add("FAIL", "gpu", "nvidia-smi not found", "Install the NVIDIA driver or add nvidia-smi to PATH.")
+        return checks
+    rc, so, se = run_capture([nvidia_smi, "--query-gpu=name,driver_version,memory.total",
+                              "--format=csv,noheader"], timeout=15)
+    if rc != 0:
+        msg = (se or so or "unknown error").strip().splitlines()[0] if (se or so) else "unknown error"
+        add("FAIL", "gpu", "nvidia-smi failed: %s" % msg, "Check the NVIDIA driver installation and permissions.")
+        return checks
+    rows = [ln.strip() for ln in so.splitlines() if ln.strip()]
+    if not rows:
+        add("FAIL", "gpu", "nvidia-smi returned no GPUs", "Check that the GPUs are visible to this host.")
+        return checks
+    gpus = []
+    for ln in rows:
+        parts = [x.strip() for x in ln.split(",")]
+        name = parts[0] if parts else ln
+        drv = parts[1] if len(parts) > 1 else "?"
+        mem = parts[2] if len(parts) > 2 else "?"
+        gpus.append((name, drv, mem))
+    names = [g[0] for g in gpus]
+    v100 = [g for g in gpus if "v100" in g[0].lower()]
+    v100s = [g for g in gpus if "v100s" in g[0].lower()]
+    if not v100:
+        add("FAIL", "gpu", "no Tesla V100 found (found: %s)" % "; ".join(names),
+            "BeeFast targets Volta V100 (sm_70); other GPUs are not supported by this build.")
+    elif len(v100) == 1:
+        extra = " (V100S 32GB detected; sm_70 compatible but untested on this fork)" if v100s else ""
+        add("WARN", "gpu", "1x %s%s; tuned for 2x V100-16GB" % (v100[0][0], extra),
+            "Two V100 cards are recommended for the published BeeFast configuration.")
+    else:
+        extra = ""
+        if v100s:
+            extra = " (V100S 32GB detected; sm_70 compatible but untested on this fork)"
+        add("PASS", "gpu", "%dx %s%s" % (len(v100), v100[0][0], extra))
+    # Driver check (one merged line per host).
+    drivers = sorted(set(g[1] for g in gpus if g[1] != "?"))
+    drv_str = ", ".join(drivers) if drivers else gpus[0][1]
+    if drivers:
+        try:
+            major = int(re.match(r"(\d+)", drivers[0]).group(1))
+        except Exception:
+            major = 0
+        if major >= 575:
+            add("PASS", "driver", "%s" % drv_str)
+        elif major >= 550:
+            add("WARN", "driver", "%s (CUDA 12.9 rig uses 580.x)" % drv_str,
+                "Update the NVIDIA driver if you hit CUDA errors.")
+        else:
+            add("WARN", "driver", "%s is old for CUDA 12.9 (575+ recommended)" % drv_str,
+                "Update the NVIDIA driver if the engine fails to start.")
+    else:
+        add("WARN", "driver", "could not parse driver version from nvidia-smi")
+    # Optional ECC / power snapshot, never fatal.
+    try:
+        rc2, so2, _ = run_capture([nvidia_smi, "--query-gpu=ecc.mode.current,power.limit",
+                                   "--format=csv,noheader"], timeout=10)
+        if rc2 == 0 and so2.strip():
+            eccs, pwrs = [], []
+            for ln in so2.splitlines():
+                parts = [x.strip() for x in ln.split(",")]
+                if len(parts) >= 2:
+                    eccs.append(parts[0])
+                    m = re.match(r"([0-9.]+)", parts[1])
+                    if m:
+                        pwrs.append(float(m.group(1)))
+            if eccs:
+                if any(e.lower() == "enabled" for e in eccs) and all(e.lower() == "enabled" for e in eccs):
+                    add("PASS", "ecc", "enabled on all detected GPUs")
+                elif any(e.lower() == "disabled" for e in eccs):
+                    add("WARN", "ecc", "ECC disabled on at least one GPU (%s)" % ", ".join(eccs),
+                        "Keep ECC enabled for V100 safety.")
+                else:
+                    add("PASS", "ecc", ", ".join(eccs))
+            if pwrs:
+                if max(pwrs) > 225.0:
+                    add("WARN", "power", "power limit up to %.0f W (rig reference: 200 W cap)" % max(pwrs),
+                        "The BeeFast rig uses a 200 W cap per V100.")
+                else:
+                    add("PASS", "power", "power limit %s W" % "/".join("%.0f" % x for x in pwrs))
+    except Exception:
+        pass
+    return checks
+
+
+def cmd_doctor(args, g):
+    cfg = g["cfg"]
+    checks = []
+
+    def add(level, name, detail, hint=None):
+        checks.append({"level": level, "name": name, "detail": detail, "hint": hint})
+
+    cfg_path = Path(cfg["_CONFIG_PATH"])
+    if cfg_path.is_file():
+        add("PASS", "config", str(cfg_path))
+    else:
+        add("WARN", "config", "%s not found (run ./install.sh or beefast config --write)" % cfg_path)
+
+    # OS and CUDA toolkit are informational for runtime; binary is what matters.
+    if sys.platform.startswith("linux"):
+        add("PASS", "os", "Linux (%s)" % os.uname().machine if hasattr(os, "uname") else "Linux")
+    else:
+        add("WARN", "os", "%s (BeeFast engine binaries target Linux x86_64; CLI checks continue)" % sys.platform)
+
+    nvcc = "/usr/local/cuda-12.9/bin/nvcc"
+    if not Path(nvcc).is_file():
+        found = shutil.which("nvcc")
+        nvcc = found if found else ""
+    if nvcc:
+        add("PASS", "cuda", nvcc)
+    else:
+        add("WARN", "cuda", "nvcc not found (needed only to rebuild the engine)", "Install CUDA 12.9 or set PATH for nvcc.")
+
+    checks.extend(check_gpu_checks(no_gpu_enabled(args)))
+
+    # Engine binary.
+    bin_path = Path(cfg["BEEFAST_BIN"])
+    if not bin_path.is_file():
+        add("FAIL", "binary", "not found: %s" % bin_path, "Run ./install.sh from the BeeFast repo (or build with the bee-qwen4 preset).")
+    elif not os.access(str(bin_path), os.X_OK):
+        add("FAIL", "binary", "not executable: %s" % bin_path, "Run: chmod +x %s (or rebuild with ./install.sh)." % bin_path)
+    else:
+        rc, so, se = run_capture([str(bin_path), "--version"], timeout=20)
+        first = (so or se).strip().splitlines()[0] if (so or se).strip() else ""
+        if rc == 0 and first:
+            add("PASS", "binary", "%s (%s)" % (bin_path, first))
+        elif rc == 0:
+            add("PASS", "binary", str(bin_path))
+        else:
+            add("FAIL", "binary", "%s exists but --version failed: %s" %
+                (bin_path, (se or so).strip().splitlines()[-1] if (se or so).strip() else "rc=%d" % rc),
+                "Rebuild with ./install.sh; check that the CUDA driver and libraries match.")
+    vx_prefill = bin_path.parent / "vx-prefill"
+    if vx_prefill.exists():
+        add("PASS", "prefill-bin", str(vx_prefill))
+    else:
+        add("WARN", "prefill-bin", "vx-prefill not found next to vx: %s" % vx_prefill,
+            "Prefill benchmarking needs it; rebuild with ./install.sh (multicall symlinks).")
+
+    # Assets.
+    assets = Path(cfg["BEEFAST_ASSETS_DIR"])
+    needed = [assets / "qwen4_popularity.txt", assets / DRAFTER_VOCAB_NAME]
+    missing = [str(p) for p in needed if not p.is_file()]
+    if not assets.is_dir():
+        add("FAIL", "assets", "assets directory not found: %s" % assets,
+            "Point BEEFAST_ASSETS_DIR at the repo assets/ directory (re-run ./install.sh).")
+    elif missing:
+        add("FAIL", "assets", "missing %s" % ", ".join(missing),
+            "Re-clone or restore assets/; VX_ASSETS_DIR must point at it.")
+    else:
+        add("PASS", "assets", str(assets))
+
+    # Model files.
+    model, shard2 = find_model_pair(cfg, configured=True)
+    if not model or not model.is_file():
+        add("FAIL", "model", "shard 1 not found (searched %s)" % ", ".join(model_search_dirs(cfg)[:4]),
+            "Run 'beefast fetch' or 'beefast config --model-dir /path/to/models --write'.")
+    else:
+        sz = model.stat().st_size
+        if sz == EXPECTED_SHARD1_SIZE:
+            add("PASS", "model", "%s (%s)" % (model, fmt_size(sz)))
+        else:
+            add("WARN", "model", "%s (%s; expected %s for the tested 4.0bpw upstream-vtq11 file)" %
+                (model, fmt_size(sz), fmt_size(EXPECTED_SHARD1_SIZE)),
+                "If this is a different VTQ build, verify it with vx inspect; the tuned sizes assume upstream-vtq11 4.0bpw.")
+        if not shard2 or not shard2.is_file():
+            cand = sibling_shard2(model)
+            if cand:
+                shard2 = cand
+        if not shard2 or not shard2.is_file():
+            add("FAIL", "model-shard2", "PLE shard 2 not found next to %s" % model.name,
+                "Both shards must be in the same folder; run 'beefast fetch'.")
+        else:
+            sz2 = shard2.stat().st_size
+            if sz2 == EXPECTED_SHARD2_SIZE:
+                add("PASS", "model-shard2", "%s (%s)" % (shard2, fmt_size(sz2)))
+            else:
+                add("WARN", "model-shard2", "%s (%s; expected %s for the tested 4.0bpw PLE shard)" %
+                    (shard2, fmt_size(sz2), fmt_size(EXPECTED_SHARD2_SIZE)),
+                    "Verify the model files; the tuned setup expects the 11.52 GB PLE shard.")
+
+    # Drafter.
+    drafter, vocab = find_drafter(cfg, model_shard1=model, configured=True)
+    if not drafter:
+        add("WARN", "drafter", "DFlash2-B16 drafter not found (decode falls back to slower non-speculative mode)",
+            "Run 'beefast fetch' or pass --no-drafter; decode benchmarks need it for the published numbers.")
+    elif not vocab:
+        add("WARN", "drafter", "%s found but vocab %s is missing" % (drafter, DRAFTER_VOCAB_NAME),
+            "Run 'beefast fetch' or restore assets/qwen4_ko_vocab64k_ids.txt.")
+    else:
+        add("PASS", "drafter", "%s (vocab: %s)" % (drafter, vocab))
+
+    # PLE keeper (read-only check).
+    data = keeper_status_data(cfg)
+    if not data["binary_exists"]:
+        add("WARN", "keeper", "PLE keeper binary not built (%s)" % data["binary"],
+            "Re-run ./install.sh without --no-keeper to build it (optional).")
+    elif data["running"]:
+        st = data.get("status") or {}
+        if keeper_ready(data):
+            add("PASS", "keeper", "running (%s)" % keeper_status_line(data))
+        else:
+            add("WARN", "keeper", "running (%s)" % keeper_status_line(data),
+                "Wait for warm-up or check 'beefast keeper status' / log %s." % data["paths"]["keeper_log"])
+    else:
+        add("WARN", "keeper", "not running (optional; start with 'beefast keeper start')",
+            "The published decode numbers keep the 11.52 GB PLE shard resident via the keeper.")
+
+    # Port.
+    port_str = str(cfg.get("BEEFAST_PORT", "8094"))
+    host = str(cfg.get("BEEFAST_HOST", "127.0.0.1"))
+    try:
+        port = int(port_str)
+        if not (1 <= port <= 65535):
+            raise ValueError
+        if port_in_use(host, port):
+            add("WARN", "port", "%s:%d is already in use" % (host, port),
+                "Stop the other server or use 'beefast serve --port <other>'.")
+        else:
+            add("PASS", "port", "%s:%d is free" % (host, port))
+    except ValueError:
+        add("FAIL", "port", "invalid port %r" % port_str, "Set BEEFAST_PORT to a number between 1 and 65535.")
+
+    counts = {"PASS": 0, "WARN": 0, "FAIL": 0, "SKIP": 0}
+    for c in checks:
+        counts[c["level"]] = counts.get(c["level"], 0) + 1
+    if args.json:
+        out(json.dumps({"checks": checks, "summary": counts, "config": str(cfg_path)}, indent=2))
+    else:
+        out("BeeFast doctor (CLI %s)" % CLI_VERSION)
+        out("Config: %s" % cfg_path)
+        for c in checks:
+            out("[%s] %-11s %s" % (c["level"], c["name"], c["detail"]))
+            if c.get("hint") and c["level"] in ("FAIL", "WARN"):
+                out("       hint: %s" % c["hint"])
+        out("")
+        out("Summary: %d pass, %d warn, %d fail, %d skip" %
+            (counts["PASS"], counts["WARN"], counts["FAIL"], counts["SKIP"]))
+        if counts["FAIL"] > 0:
+            out("Next steps: fix the FAIL items above, then re-run 'beefast doctor'.")
+        elif counts["WARN"] > 0:
+            out("Next steps: 'beefast serve' should work; review warnings for peak performance.")
+        else:
+            out("Ready. Try: beefast serve   (or: beefast bench decode)")
+    return 1 if counts["FAIL"] > 0 else 0
+
+
+def port_in_use(host, port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(0.5)
+    try:
+        bind_host = host
+        if host in ("0.0.0.0", "::", ""):
+            bind_host = ""
+        elif host == "localhost":
+            try:
+                bind_host = socket.gethostbyname("localhost")
+            except Exception:
+                bind_host = "127.0.0.1"
+        s.bind((bind_host, int(port)))
+        return False
+    except OSError:
+        return True
+    except Exception:
+        return False
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# keeper subcommand
+# ---------------------------------------------------------------------------
+
+def cmd_keeper(args, g):
+    cfg = g["cfg"]
+    p = state_paths(cfg)
+    if args.keeper_cmd == "start":
+        started, msg = start_keeper(
+            cfg,
+            threads=args.threads,
+            no_mlock=args.no_mlock,
+            timeout=args.timeout,
+            wait=not args.no_wait,
+            no_wait=args.no_wait,
+        )
+        return 0
+    if args.keeper_cmd == "stop":
+        return stop_keeper(cfg, quiet=False)
+    if args.keeper_cmd == "status":
+        data = keeper_status_data(cfg)
+        if args.json:
+            out(json.dumps(data, indent=2))
+            return 0
+        out("PLE keeper: %s" % keeper_status_line(data))
+        out("  binary : %s%s" % (data["binary"], "" if data["binary_exists"] else " (not built)"))
+        out("  shard2 : %s" % (data["shard2"] or "(not found)"))
+        out("  state  : %s" % data["paths"]["state"])
+        if data["running"]:
+            st = data.get("status") or {}
+            out("  log    : %s" % data["paths"]["keeper_log"])
+            if st:
+                out("  warm   : %.2f s, lock: %.3f s, locked: %s, resident: %.2f%%" % (
+                    float(st.get("warm_seconds", 0.0)), float(st.get("lock_seconds", 0.0)),
+                    str(st.get("locked", False)), float(st.get("resident_pct", 0.0))))
+            else:
+                out("  status : warming (no status JSON yet)")
+        else:
+            if data.get("stale_status"):
+                out("  note   : stale status file found; keeper is not running")
+            out("  start  : beefast keeper start")
+        return 0
+    raise CliError("unknown keeper action")
+
+
+# ---------------------------------------------------------------------------
+# config subcommand
+# ---------------------------------------------------------------------------
+
+def run_config(args, g):
+    cfg = dict(g["cfg"])
+    cfg_path = Path(g["config_path"])
+    changed = False
+    explicit_change = False
+
+    if args.model_dir:
+        md = Path(args.model_dir).expanduser().resolve()
+        if not md.is_dir():
+            raise CliError("model dir not found: %s" % md)
+        cfg["BEEFAST_MODEL_DIR"] = str(md)
+        cfg["BEEFAST_MODEL"] = ""
+        cfg["BEEFAST_MODEL_SHARD2"] = ""
+        explicit_change = True
+        changed = True
+        m, s2 = find_model_pair(cfg, extra_dirs=[str(md)], configured=False, only_extra=True)
+        if m:
+            cfg["BEEFAST_MODEL"] = str(m)
+        if s2:
+            cfg["BEEFAST_MODEL_SHARD2"] = str(s2)
+    if args.drafter_dir:
+        dd = Path(args.drafter_dir).expanduser().resolve()
+        if not dd.is_dir():
+            raise CliError("drafter dir not found: %s" % dd)
+        cfg["BEEFAST_DRAFTER_DIR"] = str(dd)
+        cfg["BEEFAST_DRAFTER_VOCAB"] = ""
+        explicit_change = True
+        changed = True
+        v = resolve_vocab(cfg, dd, use_config=False)
+        if v:
+            cfg["BEEFAST_DRAFTER_VOCAB"] = str(v)
+    if args.model:
+        mp = Path(args.model).expanduser().resolve()
+        if not mp.is_file():
+            raise CliError("model shard 1 not found: %s" % mp)
+        cfg["BEEFAST_MODEL"] = str(mp)
+        explicit_change = True
+        changed = True
+        if not args.shard2:
+            s2 = sibling_shard2(mp)
+            cfg["BEEFAST_MODEL_SHARD2"] = str(s2) if s2 else cfg.get("BEEFAST_MODEL_SHARD2", "")
+    if args.shard2:
+        sp = Path(args.shard2).expanduser().resolve()
+        if not sp.is_file():
+            raise CliError("model shard 2 not found: %s" % sp)
+        cfg["BEEFAST_MODEL_SHARD2"] = str(sp)
+        explicit_change = True
+        changed = True
+    if args.drafter_vocab:
+        vp = Path(args.drafter_vocab).expanduser().resolve()
+        if not vp.is_file():
+            raise CliError("drafter vocab file not found: %s" % vp)
+        cfg["BEEFAST_DRAFTER_VOCAB"] = str(vp)
+        explicit_change = True
+        changed = True
+    if args.port is not None:
+        try:
+            port = int(args.port)
+            if not 1 <= port <= 65535:
+                raise ValueError
+        except ValueError:
+            raise CliError("port must be an integer between 1 and 65535")
+        cfg["BEEFAST_PORT"] = str(port)
+        explicit_change = True
+        changed = True
+    if args.ctx is not None:
+        try:
+            ctx = int(args.ctx)
+            if ctx < 256 or ctx > 1048576:
+                raise ValueError
+        except ValueError:
+            raise CliError("ctx must be an integer between 256 and 1048576")
+        cfg["BEEFAST_CTX"] = str(ctx)
+        explicit_change = True
+        changed = True
+    if args.host:
+        cfg["BEEFAST_HOST"] = args.host
+        explicit_change = True
+        changed = True
+
+    # Fill missing/detected model and drafter without crossing explicit dirs.
+    if args.model_dir:
+        m, s2 = find_model_pair(cfg, extra_dirs=[cfg["BEEFAST_MODEL_DIR"]], configured=False, only_extra=True)
+        cfg["BEEFAST_MODEL"] = str(m) if m else ""
+        cfg["BEEFAST_MODEL_SHARD2"] = str(s2) if s2 else ""
+        if m or s2:
+            changed = True
+    else:
+        m, s2 = find_model_pair(cfg, configured=True)
+        if not cfg.get("BEEFAST_MODEL") and m and not args.model:
+            cfg["BEEFAST_MODEL"] = str(m)
+            changed = True
+        if not cfg.get("BEEFAST_MODEL_SHARD2") and s2 and not args.shard2:
+            cfg["BEEFAST_MODEL_SHARD2"] = str(s2)
+            changed = True
+    if not args.drafter_dir and not cfg.get("BEEFAST_DRAFTER_DIR"):
+        d, v = find_drafter(cfg, model_shard1=m, configured=True)
+        if d:
+            cfg["BEEFAST_DRAFTER_DIR"] = str(d)
+            changed = True
+        if v and not cfg.get("BEEFAST_DRAFTER_VOCAB"):
+            cfg["BEEFAST_DRAFTER_VOCAB"] = str(v)
+            changed = True
+
+    # Remove transient keys before saving.
+    save_cfg = dict(cfg)
+    save_cfg.pop("_CONFIG_PATH", None)
+    for key in CONFIG_KEYS:
+        save_cfg.setdefault(key, "")
+
+    if args.write:
+        if args.model_dir and not save_cfg.get("BEEFAST_MODEL"):
+            out("[beefast] WARNING: no model found under %s (expected *00001-of-00002.gguf plus shard 2)." % args.model_dir)
+            out("          Run 'beefast fetch' or 'beefast config --model-dir /path/to/models --write' later.")
+        written, did = save_config(cfg_path, save_cfg)
+        out("Config %s: %s" % ("written" if did else "unchanged", written))
+        for key in ("BEEFAST_BIN", "BEEFAST_KEEPER_BIN", "BEEFAST_ASSETS_DIR", "BEEFAST_MODEL",
+                    "BEEFAST_MODEL_SHARD2", "BEEFAST_DRAFTER_DIR", "BEEFAST_DRAFTER_VOCAB",
+                    "BEEFAST_HOST", "BEEFAST_PORT", "BEEFAST_CTX"):
+            out("  %-22s %s" % (key + ":", save_cfg.get(key, "") or "(not set)"))
+        return 0
+
+    if args.show_paths:
+        out("config=%s" % cfg_path)
+        out("config_exists=%s" % ("1" if cfg_path.is_file() else "0"))
+        for key in ("BEEFAST_REPO", "BEEFAST_BIN", "BEEFAST_ASSETS_DIR", "BEEFAST_MODEL_DIR",
+                    "BEEFAST_MODEL", "BEEFAST_MODEL_SHARD2", "BEEFAST_DRAFTER_DIR",
+                    "BEEFAST_DRAFTER_VOCAB", "BEEFAST_STATE_DIR", "BEEFAST_LOG_DIR"):
+            out("%s=%s" % (key, save_cfg.get(key, "")))
+        return 0
+
+    if explicit_change and not args.write:
+        out("Proposed config changes (not saved; pass --write to save):")
+        for key in CONFIG_KEYS:
+            if save_cfg.get(key, "") != g["cfg"].get(key, ""):
+                out("  %-22s %s -> %s" % (key, g["cfg"].get(key, "") or "(unset)", save_cfg.get(key, "") or "(unset)"))
+    else:
+        out("Config file: %s%s" % (cfg_path, "" if cfg_path.is_file() else " (not found; showing defaults)"))
+        for key in CONFIG_KEYS:
+            out("%s=%s" % (key, save_cfg.get(key, "")))
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# serve
+# ---------------------------------------------------------------------------
+
+def cmd_serve(args, g):
+    cfg = g["cfg"]
+    dry = dry_run_enabled(args)
+    model, shard2 = find_model_pair(cfg, configured=True)
+    if not model or not model.is_file():
+        raise CliError("model shard 1 not found. Run 'beefast doctor', 'beefast fetch', or set --model-dir.")
+    if not shard2 or not shard2.is_file():
+        raise CliError("PLE shard 2 not found next to %s. Both shards are required." % model)
+    bin_path = Path(cfg["BEEFAST_BIN"])
+    if not bin_path.is_file():
+        raise CliError("engine binary not found: %s\n  Run ./install.sh first." % bin_path)
+    if not os.access(str(bin_path), os.X_OK):
+        raise CliError("engine binary is not executable: %s\n  Run: chmod +x %s" % (bin_path, bin_path))
+    drafter, vocab = find_drafter(cfg, model_shard1=model, configured=True)
+    use_drafter = (not args.no_drafter) and drafter is not None and vocab is not None
+    if not args.no_drafter and not use_drafter:
+        out("[beefast] NOTE: DFlash2 drafter/vocab not found; serving without speculative drafter (decode will be slower).")
+        out("          Install it with 'beefast fetch' for the tuned decode path.")
+    try:
+        ctx = int(args.ctx if args.ctx is not None else cfg["BEEFAST_CTX"])
+        port = int(args.port if args.port is not None else cfg["BEEFAST_PORT"])
+    except ValueError:
+        raise CliError("ctx and port must be integers")
+    if ctx < 256 or ctx > 1048576:
+        raise CliError("--ctx must be between 256 and 1048576")
+    if not 1 <= port <= 65535:
+        raise CliError("--port must be between 1 and 65535")
+    host = args.host or cfg["BEEFAST_HOST"]
+    extra = []
+    for chunk in (args.extra_args or []):
+        extra.extend(shlex.split(chunk))
+    cmd = [str(bin_path), "serve", str(model),
+           "--stages", "0,1", "--parallel", "tp_ep", "--slots", "1",
+           "--ctx", str(ctx), "--kv", "f16", "--ple-map", "--no-relax",
+           "--host", host, "--port", str(port)] + extra
+    env = env_for_serve(cfg, drafter, vocab, use_drafter)
+    if not dry and port_in_use(host, port):
+        raise CliError("port %d on %s is already in use. Stop the other process or use 'beefast serve --port <other>'." % (port, host))
+    out("[beefast] model  : %s" % model)
+    out("[beefast] shard2 : %s" % shard2)
+    out("[beefast] drafter: %s" % (drafter if use_drafter else "disabled"))
+    out("[beefast] context: %d, slots: 1, kv: f16, no-relax, TP-EP 2" % ctx)
+    if dry:
+        out("[beefast] PLE keeper: not started (dry-run)")
+        display_cmd(cmd, env)
+        return 0
+    kres = ensure_keeper_for_run(cfg, no_keeper=args.no_keeper)
+    started_keeper = bool(kres.get("started"))
+    endpoint = "http://%s:%d/v1" % (host, port)
+    out("")
+    out("[beefast] OpenAI-compatible endpoint: %s" % endpoint)
+    out("[beefast] Quick test:")
+    out("  curl -s %s/chat/completions -H 'Content-Type: application/json' \\" % endpoint)
+    out("    -d '{\"model\":\"qwen4\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}],\"max_tokens\":64}'")
+    out("[beefast] Press Ctrl-C to stop the server.")
+    out("")
+    display_cmd(cmd, None)
+    proc = None
+
+    def forward_signal(sig, frame):
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.send_signal(sig)
+            except Exception:
+                pass
+
+    old_int = signal.getsignal(signal.SIGINT)
+    old_term = signal.getsignal(signal.SIGTERM)
+    try:
+        signal.signal(signal.SIGINT, forward_signal)
+        signal.signal(signal.SIGTERM, forward_signal)
+    except Exception:
+        pass
+    rc = 1
+    pinfo = state_paths(cfg)
+    pid_written = False
+    proc = None
+    try:
+        try:
+            proc = subprocess.Popen(cmd, env=env)
+        except FileNotFoundError:
+            raise CliError("engine binary vanished: %s" % bin_path)
+        try:
+            pinfo["state"].mkdir(parents=True, exist_ok=True)
+            pinfo["serve_pid"].write_text("%d\n" % proc.pid, encoding="ascii")
+            pid_written = True
+        except Exception:
+            pass
+        rc = proc.wait()
+    except KeyboardInterrupt:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=10)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        rc = 130
+    finally:
+        if pid_written:
+            try:
+                if pinfo["serve_pid"].is_file() and pinfo["serve_pid"].read_text(encoding="ascii").strip() == str(proc.pid):
+                    pinfo["serve_pid"].unlink()
+            except Exception:
+                pass
+        try:
+            signal.signal(signal.SIGINT, old_int)
+            signal.signal(signal.SIGTERM, old_term)
+        except Exception:
+            pass
+        if started_keeper:
+            out("")
+            out("[beefast] Stopping PLE keeper started by this serve...")
+            try:
+                stop_keeper(cfg, quiet=False)
+            except Exception as e:
+                out("[beefast] WARNING: could not stop keeper: %s (try: beefast keeper stop)" % e)
+        elif not args.no_keeper:
+            out("[beefast] PLE keeper was already running and is left running ('beefast keeper stop' to stop it).")
+    if rc != 0:
+        out("[beefast] server exited with code %s" % rc)
+    return rc
+
+
+# ---------------------------------------------------------------------------
+# bench
+# ---------------------------------------------------------------------------
+
+def chmod_guess_noop():
+    pass
+
+
+def parse_decode_summary(json_path):
+    data = read_json(json_path)
+    if data is None:
+        return None
+    if isinstance(data, dict):
+        items = data.get("items_summary")
+        if isinstance(items, list) and items:
+            it = items[0]
+            med = it.get("median_steady_tok_s")
+            peak = it.get("peak_steady_tok_s")
+            etau = it.get("mean_accept_len")
+            toks = it.get("measured_tokens")
+            wins = it.get("measured_windows")
+            ttft = it.get("min_ttft_ms")
+            if ttft is None:
+                ttft = it.get("ttft_ms_mean")
+            if med is not None or peak is not None:
+                return {"median": med, "peak": peak, "etau": etau, "tokens": toks,
+                        "windows": wins, "ttft_ms": ttft, "reps": it.get("measured_reps")}
+        runs = data.get("runs")
+        if isinstance(runs, list) and runs:
+            vals = []
+            for r in runs[1:] if len(runs) > 1 else runs:
+                v = r.get("steady_sum_tok_s")
+                if isinstance(v, (int, float)):
+                    vals.append(v)
+            if vals:
+                vals_sorted = sorted(vals)
+                med = vals_sorted[len(vals_sorted) // 2] if len(vals_sorted) % 2 else \
+                    0.5 * (vals_sorted[len(vals_sorted) // 2 - 1] + vals_sorted[len(vals_sorted) // 2])
+                return {"median": med, "peak": max(vals), "etau": None, "tokens": None,
+                        "windows": None, "ttft_ms": None, "reps": len(vals)}
+    return None
+
+
+def fmt_decode_summary(s):
+    def f1(v):
+        return "%.1f" % float(v) if isinstance(v, (int, float)) else "?"
+    parts = ["Decode summary: median %s tok/s | peak %s tok/s" % (f1(s.get("median")), f1(s.get("peak")))]
+    if isinstance(s.get("etau"), (int, float)):
+        etau = "E[tau] %.2f" % float(s["etau"])
+        if s.get("tokens") is not None and s.get("windows") is not None:
+            etau += " (%s/%s)" % (s["tokens"], s["windows"])
+        parts.append(etau)
+    if isinstance(s.get("ttft_ms"), (int, float)):
+        parts.append("TTFT %.0f ms" % float(s["ttft_ms"]))
+    if s.get("reps"):
+        parts.append("measured reps: %s" % s["reps"])
+    return " | ".join(parts)
+
+
+def parse_prefill_runs(text):
+    runs = []
+    pattern = re.compile(r"tp_ep prefill.*?wall\s+([0-9.]+)\s*s\s*=\s*([0-9.]+)\s*tok/s")
+    for m in pattern.finditer(text):
+        runs.append((float(m.group(1)), float(m.group(2))))
+    if not runs:
+        # Fallback: bench TTFT lines "#N: ... tokens, TTFT X s = Y tok/s"
+        pat2 = re.compile(r"#(\d+):\s+(\d+) tokens,\s*TTFT\s+([0-9.]+)\s*s\s*=\s*([0-9.]+)\s*tok/s")
+        found = {}
+        for m in pat2.finditer(text):
+            found[int(m.group(1))] = (float(m.group(3)), float(m.group(4)))
+        for k in sorted(found):
+            runs.append(found[k])
+    return runs
+
+
+def fmt_prefill_summary(runs):
+    if not runs:
+        return "Prefill summary: could not parse tok/s lines; see the log file."
+    pieces = []
+    for i, (secs, toks) in enumerate(runs, 1):
+        tag = "cold" if i == 1 else "warm"
+        pieces.append("run %d: %.3f s = %.1f tok/s (%s)" % (i, secs, toks, tag))
+    warm = runs[1:] if len(runs) > 1 else runs
+    best_secs, best_toks = max(warm, key=lambda x: x[1])
+    med = sorted(x[1] for x in warm)
+    if len(med) % 2:
+        med_toks = med[len(med) // 2]
+    else:
+        med_toks = 0.5 * (med[len(med) // 2 - 1] + med[len(med) // 2])
+    return ("Prefill runs: %s\nPrefill summary: warm median %.1f tok/s | warm peak %.1f tok/s (%.3f s)" %
+            ("; ".join(pieces), med_toks, best_toks, best_secs))
+
+
+def run_bench_decode(cfg, args, decode_json, log_path, drafter, vocab, use_drafter):
+    bin_path = Path(cfg["BEEFAST_BIN"])
+    model, shard2 = find_model_pair(cfg, configured=True)
+    prompt = Path(cfg["BEEFAST_REPO"]) / PROMPT_REL
+    if not prompt.is_file():
+        prompt = Path(__file__).resolve().parent.parent / PROMPT_REL
+    if not prompt.is_file():
+        raise CliError("decode prompt file not found: %s" % prompt)
+    ctx = int(args.ctx if args.ctx is not None else cfg["BEEFAST_CTX"])
+    reps = int(args.reps)
+    max_tokens = int(args.max_tokens)
+    cmd = [str(bin_path), "bench", str(model),
+           "--set", str(prompt), "--each-item", "--n", "1", "--slots", "1",
+           "--rows", "16", "--ctx", str(ctx), "--reps", str(reps),
+           "--max-tokens", str(max_tokens), "--temperature", "0",
+           "--no-think", "--no-reuse", "--no-relax", "--kv", "f16", "--ple-map",
+           "--stages", "0,1", "--parallel", "tp_ep", "--stage-link", "host",
+           "--out", str(decode_json)]
+    env = env_for_decode(cfg, drafter, vocab, use_drafter)
+    out("")
+    out("== BeeFast decode benchmark ==")
+    out("Prompt: %s | reps: %d | max-tokens: %d | ctx: %d" % (prompt.name, reps, max_tokens, ctx))
+    out("Drafter: %s" % (drafter if use_drafter else "disabled"))
+    display_cmd(cmd, env)
+    if dry_run_enabled(args):
+        out("[dry-run] decode benchmark not started.")
+        return 0
+    decode_json.parent.mkdir(parents=True, exist_ok=True)
+    rc = run_streaming(cmd, env=env, log_path=log_path)
+    if rc != 0:
+        out("[beefast] ERROR: decode benchmark failed with exit code %d (log: %s)" % (rc, log_path))
+        return rc
+    summary = parse_decode_summary(decode_json)
+    if summary:
+        out(fmt_decode_summary(summary))
+    else:
+        out("Decode finished, but %s could not be parsed for a summary; see the log." % decode_json)
+    out("Saved JSON: %s" % decode_json)
+    out("Saved log : %s" % log_path)
+    return 0
+
+
+def run_bench_prefill(cfg, args, prefill_log):
+    bin_path = Path(cfg["BEEFAST_BIN"])
+    vx_prefill = bin_path.parent / "vx-prefill"
+    if not vx_prefill.is_file():
+        raise CliError("vx-prefill not found next to vx: %s\n  Rebuild with ./install.sh so the multicall symlinks exist." % vx_prefill)
+    model, shard2 = find_model_pair(cfg, configured=True)
+    prompt = Path(cfg["BEEFAST_REPO"]) / PREFILL_PROMPT_REL
+    if not prompt.is_file():
+        prompt = Path(__file__).resolve().parent.parent / PREFILL_PROMPT_REL
+    if not prompt.is_file():
+        raise CliError("prefill prompt file not found: %s" % prompt)
+    reps = int(args.reps)
+    cmd = [str(vx_prefill), "prefill", str(model),
+           "--stages", "0,1", "--parallel", "tp_ep", "--mode", "default",
+           "--kv", "f16", "--max-requests", "1", "--max-context", "4097",
+           "--opt-in", "pf_hi", "--prompts", str(prompt), "--bench", str(reps),
+           "--stage-link", "p2p"]
+    env = env_for_prefill(cfg, dense_all=bool(args.dense_all))
+    out("")
+    out("== BeeFast prefill benchmark ==")
+    out("Prompt: 4096 tokens (%s) | bench runs: %d | dense-all: %s" %
+        (prompt.name, reps, "on" if args.dense_all else "off"))
+    display_cmd(cmd, env)
+    if dry_run_enabled(args):
+        out("[dry-run] prefill benchmark not started.")
+        return 0
+    prefill_log.parent.mkdir(parents=True, exist_ok=True)
+    rc = run_streaming(cmd, env=env, log_path=prefill_log)
+    if rc != 0:
+        out("[beefast] ERROR: prefill benchmark failed with exit code %d (log: %s)" % (rc, prefill_log))
+        return rc
+    text = ""
+    try:
+        text = Path(prefill_log).read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    runs = parse_prefill_runs(text)
+    out(fmt_prefill_summary(runs))
+    out("Saved log : %s" % prefill_log)
+    return 0
+
+
+def cmd_bench(args, g):
+    cfg = g["cfg"]
+    kind = args.kind
+    if args.reps <= 0:
+        raise CliError("--reps must be > 0")
+    if args.max_tokens <= 0:
+        raise CliError("--max-tokens must be > 0")
+    model, shard2 = find_model_pair(cfg, configured=True)
+    if not model or not model.is_file():
+        raise CliError("model shard 1 not found. Run 'beefast doctor', 'beefast fetch', or set --model-dir.")
+    if not shard2 or not shard2.is_file():
+        raise CliError("PLE shard 2 not found next to %s. Both shards are required." % model)
+    bin_path = Path(cfg["BEEFAST_BIN"])
+    if not bin_path.is_file():
+        raise CliError("engine binary not found: %s\n  Run ./install.sh first." % bin_path)
+    drafter, vocab = find_drafter(cfg, model_shard1=model, configured=True)
+    use_drafter = (not args.no_drafter) and drafter is not None and vocab is not None
+    if kind in ("decode", "all") and not use_drafter and not args.no_drafter:
+        raise CliError("DFlash2-B16 drafter/vocab not found (needed for the tuned decode benchmark).\n"
+                       "  Run 'beefast fetch' or pass --no-drafter to measure raw decode without it.")
+    ts = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    p = state_paths(cfg)
+    dry = dry_run_enabled(args)
+    if args.out:
+        out_path = Path(args.out).expanduser()
+        if kind == "all":
+            out_dir = out_path
+            decode_json = out_dir / "decode.json"
+            prefill_log = out_dir / "prefill.log"
+        elif kind == "decode":
+            decode_json = out_path
+            prefill_log = None
+        else:
+            prefill_log = out_path
+            decode_json = None
+    else:
+        if kind == "all":
+            out_dir = p["bench"] / ("all-" + ts)
+            decode_json = out_dir / "decode.json"
+            prefill_log = out_dir / "prefill.log"
+        elif kind == "decode":
+            decode_json = p["bench"] / ("decode-" + ts + ".json")
+            prefill_log = None
+        else:
+            prefill_log = p["bench"] / ("prefill-" + ts + ".log")
+            decode_json = None
+
+    # Keeper first (unless dry-run).
+    kres = {"started": False}
+    if dry:
+        out("[beefast] PLE keeper: not started (dry-run).")
+    else:
+        kres = ensure_keeper_for_run(cfg, no_keeper=args.no_keeper)
+    rcs = []
+    if kind in ("decode", "all"):
+        log_path = decode_json.with_suffix(".log") if decode_json.suffix.lower() == ".json" else \
+            Path(str(decode_json) + ".log")
+        rc = run_bench_decode(cfg, args, decode_json, log_path, drafter, vocab, use_drafter)
+        rcs.append(rc)
+        if kind == "all" and rc != 0:
+            out("[beefast] skipping prefill because decode failed.")
+            return rc
+    if kind in ("prefill", "all"):
+        rc = run_bench_prefill(cfg, args, prefill_log)
+        rcs.append(rc)
+    if not dry and kres.get("started"):
+        out("")
+        out("[beefast] PLE keeper is still running (pid %s) for your next run; stop with 'beefast keeper stop'."
+            % kres.get("pid"))
+    return max(rcs) if rcs else 0
+
+
+# ---------------------------------------------------------------------------
+# fetch
+# ---------------------------------------------------------------------------
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(4 * 1024 * 1024)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+def http_request(url, timeout=20, token=None):
+    headers = {"User-Agent": "beefast-cli/%s" % CLI_VERSION}
+    if token:
+        headers["Authorization"] = "Bearer %s" % token
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+def http_json(url, timeout=20, token=None):
+    return json.loads(http_request(url, timeout=timeout, token=token).decode("utf-8"))
+
+
+def parse_sha256sums(text):
+    sums = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) >= 2 and re.match(r"^[0-9a-fA-F]{64}$", parts[0]):
+            name = parts[-1].lstrip("*")
+            sums[Path(name).name] = parts[0].lower()
+    return sums
+
+
+def fetch_defaults(cfg):
+    endpoint = (os.environ.get("BEEFAST_HF_ENDPOINT") or os.environ.get("HF_ENDPOINT")
+                or HF_ENDPOINT_DEFAULT).rstrip("/")
+    return {
+        "endpoint": endpoint,
+        "model_repo": os.environ.get("BEEFAST_HF_MODEL_REPO") or HF_MODEL_REPO_DEFAULT,
+        "model_subdir": (os.environ.get("BEEFAST_HF_MODEL_SUBDIR") if "BEEFAST_HF_MODEL_SUBDIR" in os.environ
+                         else HF_MODEL_SUBDIR_DEFAULT).strip("/"),
+        "drafter_repo": os.environ.get("BEEFAST_HF_DRAFTER_REPO") or HF_DRAFTER_REPO_DEFAULT,
+        "revision": os.environ.get("BEEFAST_HF_REVISION") or "main",
+        "token": os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or None,
+    }
+
+
+def fetch_manual_hint(cfg, fdef, model_dest, drafter_dest):
+    sub = (fdef["model_subdir"] + "/") if fdef["model_subdir"] else ""
+    mrepo = fdef["model_repo"]
+    drepo = fdef["drafter_repo"]
+    lines = [
+        "Manual download alternative:",
+        "  hf download %s %s%s %s%s --local-dir %s" % (
+            mrepo, sub, MODEL_SHARD1_DEFAULT, sub, MODEL_SHARD2_DEFAULT, model_dest),
+        "  hf download %s --local-dir %s" % (drepo, drafter_dest),
+        "Then run: beefast config --model-dir %s --write && beefast doctor" % model_dest,
+        "Overrides: BEEFAST_HF_MODEL_REPO, BEEFAST_HF_MODEL_SUBDIR, BEEFAST_HF_DRAFTER_REPO, BEEFAST_HF_ENDPOINT, BEEFAST_HF_REVISION",
+    ]
+    return "\n".join(lines)
+
+
+def fetch_existing_check(cfg, model_dest, drafter_dest, want_model, want_drafter):
+    """Check already-present files in target dirs. Returns (model_ok, drafter_ok)."""
+    model_ok = False
+    drafter_ok = False
+    if want_model:
+        probe_cfg = dict(cfg)
+        probe_cfg["BEEFAST_MODEL"] = ""
+        probe_cfg["BEEFAST_MODEL_SHARD2"] = ""
+        m, s2 = find_model_pair(probe_cfg, extra_dirs=[str(model_dest)], configured=False, only_extra=True)
+        if m and s2:
+            try:
+                if m.stat().st_size == EXPECTED_SHARD1_SIZE and s2.stat().st_size == EXPECTED_SHARD2_SIZE:
+                    model_ok = True
+            except OSError:
+                model_ok = False
+    if want_drafter:
+        d = drafter_dest if drafter_valid_dir(drafter_dest) else None
+        if d:
+            has_cfg = (d / "config.json").is_file()
+            has_vocab = (d / DRAFTER_VOCAB_NAME).is_file() or (d / "qwen4_enko_vocab128k_ids.txt").is_file()
+            if has_cfg and has_vocab:
+                drafter_ok = True
+    return model_ok, drafter_ok
+
+
+def cmd_fetch(args, g):
+    cfg = g["cfg"]
+    repo = Path(cfg["BEEFAST_REPO"])
+    fdef = fetch_defaults(cfg)
+    if args.revision:
+        fdef["revision"] = args.revision
+    model_dest = Path(args.model_dir or cfg["BEEFAST_MODEL_DIR"]).expanduser().resolve()
+    drafter_dest = Path(args.drafter_dir or cfg.get("BEEFAST_DRAFTER_DIR") or
+                        (model_dest / "dflash2_qwen4")).expanduser().resolve()
+    if path_inside(model_dest, repo) or path_inside(drafter_dest, repo):
+        raise CliError("refusing to download inside the BeeFast repository (%s). Use ~/models/beefast or another folder outside the repo." % repo)
+    want_model = not args.drafter_only
+    want_drafter = not args.model_only
+    if not want_model and not want_drafter:
+        raise CliError("nothing to fetch")
+    dry = dry_run_enabled(args)
+
+    existing_model, existing_drafter = fetch_existing_check(cfg, model_dest, drafter_dest, want_model, want_drafter)
+    if want_model and not existing_model and not args.model_dir:
+        cm, cs2 = find_model_pair(cfg, configured=True)
+        if cm and cs2:
+            try:
+                if cm.stat().st_size == EXPECTED_SHARD1_SIZE and cs2.stat().st_size == EXPECTED_SHARD2_SIZE:
+                    existing_model = True
+            except OSError:
+                pass
+    if want_drafter and not existing_drafter and not args.drafter_dir:
+        cd, cv = find_drafter(cfg, model_shard1=None, configured=True)
+        if cd and cv and drafter_valid_dir(cd):
+            existing_drafter = True
+    if dry:
+        out("[dry-run] BeeFast fetch plan")
+        out("  Hugging Face endpoint : %s" % fdef["endpoint"])
+        if want_model:
+            out("  Model repo            : %s (revision %s%s)" % (
+                fdef["model_repo"], fdef["revision"],
+                (", subdir " + fdef["model_subdir"]) if fdef["model_subdir"] else ""))
+            out("    shard 1: %s (%s)" % (MODEL_SHARD1_DEFAULT, fmt_size(EXPECTED_SHARD1_SIZE)))
+            out("    shard 2: %s (%s)" % (MODEL_SHARD2_DEFAULT, fmt_size(EXPECTED_SHARD2_SIZE)))
+            out("    target : %s%s" % (model_dest, " (already present)" if existing_model else ""))
+        if want_drafter:
+            out("  Drafter repo          : %s (revision %s)" % (fdef["drafter_repo"], fdef["revision"]))
+            out("    files : %s" % ", ".join(DRAFTER_WANTED_FILES))
+            out("    target: %s%s" % (drafter_dest, " (already present)" if existing_drafter else ""))
+        out("  Nothing was downloaded (dry-run). Run without --dry-run to fetch.")
+        return 0
+
+    if (not want_model or existing_model) and (not want_drafter or existing_drafter):
+        out("[beefast] Requested files already appear present in the target folders.")
+        return finish_fetch_config(cfg, g, model_dest, drafter_dest, want_model, want_drafter)
+
+    # Contact the HF API before showing a download confirmation.
+    endpoint = fdef["endpoint"]
+    token = fdef["token"]
+    rev_q = urllib.parse.quote(fdef["revision"], safe="")
+    plans = {"model": None, "drafter": None}
+    try:
+        for which in ("model", "drafter"):
+            if which == "model" and (not want_model or existing_model):
+                continue
+            if which == "drafter" and (not want_drafter or existing_drafter):
+                continue
+            repo_id = fdef["model_repo"] if which == "model" else fdef["drafter_repo"]
+            meta = http_json("%s/api/models/%s" % (endpoint, repo_id), timeout=20, token=token)
+            if not isinstance(meta, dict) or "id" not in meta:
+                raise CliError("Hugging Face API returned an unexpected response for %s" % repo_id)
+            tree = http_json("%s/api/models/%s/tree/%s?recursive=true" % (endpoint, repo_id, rev_q),
+                             timeout=30, token=token)
+            if not isinstance(tree, list):
+                raise CliError("could not read file list for %s" % repo_id)
+            files = []
+            if which == "model":
+                sub = (fdef["model_subdir"] + "/") if fdef["model_subdir"] else ""
+                entries = [e for e in tree if isinstance(e, dict) and e.get("type") == "file"
+                           and str(e.get("path", "")).startswith(sub)]
+                s1 = [e for e in entries if e["path"].endswith("00001-of-00002.gguf")]
+                s2 = [e for e in entries if e["path"].endswith("00002-of-00002.gguf")]
+                if len(s1) != 1 or len(s2) != 1:
+                    raise CliError("expected shard 1/2 GGUF files under '%s' in %s but found %d/%d.\n"
+                                   "Check BEEFAST_HF_MODEL_REPO / BEEFAST_HF_MODEL_SUBDIR overrides." %
+                                   (fdef["model_subdir"], repo_id, len(s1), len(s2)))
+                sums_url = "%s/%s/resolve/%s/%sSHA256SUMS" % (endpoint, repo_id, rev_q, sub)
+                sums = {}
+                try:
+                    sums = parse_sha256sums(http_request(sums_url, timeout=20, token=token).decode("utf-8", "replace"))
+                except Exception:
+                    sums = {}
+                for e in (s1[0], s2[0]):
+                    rel = e["path"]
+                    target = model_dest / rel
+                    sha = sums.get(Path(rel).name)
+                    if not sha and repo_id == HF_MODEL_REPO_DEFAULT and fdef["model_subdir"] == HF_MODEL_SUBDIR_DEFAULT:
+                        sha = EXPECTED_SHARD1_SHA256 if Path(rel).name.endswith("00001-of-00002.gguf") else EXPECTED_SHARD2_SHA256
+                    files.append({"rel": rel, "size": int(e.get("size", 0)), "target": target, "sha": sha})
+            else:
+                by_name = {}
+                for e in tree:
+                    if isinstance(e, dict) and e.get("type") == "file":
+                        by_name[Path(str(e["path"])).name] = e
+                for name in DRAFTER_WANTED_FILES:
+                    e = by_name.get(name)
+                    if e is None:
+                        continue
+                    rel = str(e["path"])
+                    target = drafter_dest / rel
+                    files.append({"rel": rel, "size": int(e.get("size", 0)), "target": target, "sha": None})
+                names_have = {f["rel"] for f in files}
+                for required in ("config.json", "model.safetensors", DRAFTER_VOCAB_NAME):
+                    if required not in names_have:
+                        raise CliError("drafter repo %s is missing required file %s; check BEEFAST_HF_DRAFTER_REPO." %
+                                       (repo_id, required))
+                sums = {}
+                try:
+                    sums = parse_sha256sums(http_request(
+                        "%s/%s/resolve/%s/SHA256SUMS.txt" % (endpoint, repo_id, rev_q),
+                        timeout=20, token=token).decode("utf-8", "replace"))
+                except Exception:
+                    sums = {}
+                for f in files:
+                    sha = sums.get(Path(f["rel"]).name)
+                    if not sha and repo_id == HF_DRAFTER_REPO_DEFAULT:
+                        sha = DRAFTER_KNOWN_SHA256.get(Path(f["rel"]).name)
+                    f["sha"] = sha
+            plans[which] = {"repo": repo_id, "files": files}
+    except urllib.error.HTTPError as e:
+        raise CliError("Hugging Face API error %s while checking %s.\n%s" %
+                       (e.code, endpoint, fetch_manual_hint(cfg, fdef, model_dest, drafter_dest)))
+    except urllib.error.URLError as e:
+        raise CliError("cannot reach Hugging Face API at %s (%s).\n  Check network/DNS or set BEEFAST_HF_ENDPOINT.\n%s" %
+                       (endpoint, getattr(e, "reason", e), fetch_manual_hint(cfg, fdef, model_dest, drafter_dest)))
+    except (TimeoutError, socket.timeout) as e:
+        raise CliError("timed out reaching Hugging Face API at %s (%s).\n%s" %
+                       (endpoint, e, fetch_manual_hint(cfg, fdef, model_dest, drafter_dest)))
+
+    # Plan output and disk check.
+    total_missing = 0
+    out("[beefast] BeeFast fetch plan")
+    for which in ("model", "drafter"):
+        plan = plans.get(which)
+        if not plan:
+            continue
+        out("  %s repo: %s" % (which, plan["repo"]))
+        for f in plan["files"]:
+            need = 0
+            if f["target"].is_file() and f["target"].stat().st_size == f["size"]:
+                out("    [have] %s (%s)" % (f["target"], fmt_size(f["size"])))
+            else:
+                need = max(0, f["size"] - (f["target"].stat().st_size if f["target"].is_file() else 0))
+                total_missing += need
+                out("    [get ] %s (%s)" % (f["target"], fmt_size(f["size"])))
+    out("  Total to download: %s" % fmt_size(total_missing))
+    if total_missing > 0:
+        probe = model_dest if want_model else drafter_dest
+        while not probe.exists() and probe != probe.parent:
+            probe = probe.parent
+        try:
+            free = shutil.disk_usage(str(probe)).free
+            out("  Free disk space : %s at %s" % (fmt_size(free), probe))
+            if free < total_missing + 512 * 1024 * 1024:
+                raise CliError("not enough free disk space: need %s plus margin, have %s at %s." %
+                               (fmt_size(total_missing), fmt_size(free), probe))
+        except CliError:
+            raise
+        except Exception:
+            pass
+    if total_missing > 0 and not args.yes:
+        if not sys.stdin.isatty():
+            raise CliError("refusing to start a large download without --yes in non-interactive mode.\n"
+                           "  Re-run with: beefast fetch --yes")
+        ans = input("Download %s now? [y/N] " % fmt_size(total_missing)).strip().lower()
+        if ans not in ("y", "yes"):
+            out("Aborted; nothing downloaded.")
+            return 1
+
+    model_dest.mkdir(parents=True, exist_ok=True)
+    drafter_dest.mkdir(parents=True, exist_ok=True)
+    # Prefer hf / huggingface-cli; fall back to curl or aria2c.
+    hf_cli = shutil.which("hf") or shutil.which("huggingface-cli")
+    hf_ok = False
+    if hf_cli is not None:
+        for which in ("model", "drafter"):
+            plan = plans.get(which)
+            if not plan:
+                continue
+            dest = model_dest if which == "model" else drafter_dest
+            repo_id = plan["repo"]
+            rels = [f["rel"] for f in plan["files"]]
+            cmd = [hf_cli, "download", repo_id] + rels + ["--local-dir", str(dest)]
+            if fdef["revision"] != "main":
+                cmd += ["--revision", fdef["revision"]]
+            out("[beefast] Downloading %s with %s ..." % (which, Path(hf_cli).name))
+            env = os.environ.copy()
+            env["HF_ENDPOINT"] = endpoint
+            if token:
+                env.setdefault("HF_TOKEN", token)
+            try:
+                rc = subprocess.run(cmd, env=env).returncode
+            except Exception as e:
+                out("[beefast] warning: %s failed to launch: %s" % (hf_cli, e))
+                rc = 1
+            if rc == 0:
+                hf_ok = True
+            else:
+                out("[beefast] warning: %s download returned %d; continuing with fallback for missing files." %
+                    (Path(hf_cli).name, rc))
+                hf_ok = False
+    curl = shutil.which("curl")
+    aria2 = shutil.which("aria2c")
+    for which in ("model", "drafter"):
+        plan = plans.get(which)
+        if not plan:
+            continue
+        missing = []
+        for f in plan["files"]:
+            if f["target"].is_file() and f["target"].stat().st_size == f["size"]:
+                continue
+            missing.append(f)
+        if not missing:
+            continue
+        if curl is None and aria2 is None:
+            raise CliError("no downloader available (looked for hf, huggingface-cli, curl, aria2c).\n" +
+                           fetch_manual_hint(cfg, fdef, model_dest, drafter_dest))
+        out("[beefast] Downloading %d %s file(s) directly ..." % (len(missing), which))
+        for f in missing:
+            f["target"].parent.mkdir(parents=True, exist_ok=True)
+            quoted_rel = urllib.parse.quote(f["rel"], safe="/")
+            url = "%s/%s/resolve/%s/%s" % (endpoint, plan["repo"], rev_q, quoted_rel)
+            if curl is not None:
+                cmd = [curl, "-fL", "--retry", "5", "--retry-delay", "2", "-C", "-",
+                       "-o", str(f["target"]), url]
+                if token:
+                    cmd = [curl, "-fL", "--retry", "5", "--retry-delay", "2", "-C", "-",
+                           "-H", "Authorization: Bearer %s" % token,
+                           "-o", str(f["target"]), url]
+                out("[beefast] curl %s" % f["rel"])
+                rc = subprocess.run(cmd).returncode
+            else:
+                cmd = [aria2, "-c", "-x", "8", "-s", "8", "-d", str(f["target"].parent),
+                       "-o", f["target"].name, url]
+                if token:
+                    cmd = [aria2, "-c", "-x", "8", "-s", "8", "--header=Authorization: Bearer %s" % token,
+                           "-d", str(f["target"].parent), "-o", f["target"].name, url]
+                out("[beefast] aria2c %s" % f["rel"])
+                rc = subprocess.run(cmd).returncode
+            if rc != 0:
+                raise CliError("download failed for %s (exit code %d). Re-run 'beefast fetch --yes' to resume.\n%s" %
+                               (url, rc, fetch_manual_hint(cfg, fdef, model_dest, drafter_dest)))
+
+    # Size and hash verification.
+    verify_hashes = not args.no_verify
+    for which in ("model", "drafter"):
+        plan = plans.get(which)
+        if not plan:
+            continue
+        out("[beefast] Verifying %s files ..." % which)
+        for f in plan["files"]:
+            t = f["target"]
+            if not t.is_file():
+                raise CliError("expected file missing after download: %s" % t)
+            got = t.stat().st_size
+            if got != f["size"]:
+                raise CliError("size mismatch for %s: got %s (%d bytes), expected %s (%d bytes)." %
+                               (t, fmt_size(got), got, fmt_size(f["size"]), f["size"]))
+            if verify_hashes and f.get("sha"):
+                out("[beefast] sha256 %s ..." % t.name)
+                got_sha = sha256_file(t)
+                if got_sha.lower() != f["sha"].lower():
+                    raise CliError("SHA256 mismatch for %s\n  expected: %s\n  got:      %s\nDelete the file and re-run 'beefast fetch --yes'." %
+                                   (t, f["sha"], got_sha))
+                out("  [PASS] %s  %s" % (t.name, got_sha[:16] + "..."))
+            else:
+                out("  [PASS] %s  size %s%s" % (t.name, fmt_size(got),
+                                                "" if verify_hashes else " (hash check skipped)"))
+    return finish_fetch_config(cfg, g, model_dest, drafter_dest, want_model, want_drafter)
+
+
+def finish_fetch_config(cfg, g, model_dest, drafter_dest, want_model, want_drafter):
+    new_cfg = dict(cfg)
+    m = None
+    if want_model:
+        new_cfg["BEEFAST_MODEL_DIR"] = str(model_dest)
+        new_cfg["BEEFAST_MODEL"] = ""
+        new_cfg["BEEFAST_MODEL_SHARD2"] = ""
+        m, s2 = find_model_pair(new_cfg, extra_dirs=[str(model_dest)], configured=False, only_extra=True)
+        if m and s2:
+            new_cfg["BEEFAST_MODEL"] = str(m)
+            new_cfg["BEEFAST_MODEL_SHARD2"] = str(s2)
+        else:
+            # Keep a previously configured valid model (e.g. user already had it elsewhere).
+            old_cfg = dict(cfg)
+            om, os2 = find_model_pair(old_cfg, configured=True)
+            if om and os2:
+                new_cfg["BEEFAST_MODEL"] = str(om)
+                new_cfg["BEEFAST_MODEL_SHARD2"] = str(os2)
+                m = om
+    else:
+        m, s2 = find_model_pair(new_cfg, configured=True)
+        if m and s2 and not new_cfg.get("BEEFAST_MODEL_SHARD2"):
+            new_cfg["BEEFAST_MODEL"] = str(m)
+            new_cfg["BEEFAST_MODEL_SHARD2"] = str(s2)
+    if want_drafter:
+        d = None
+        v = None
+        if drafter_valid_dir(drafter_dest):
+            d = drafter_dest
+            v = resolve_vocab(new_cfg, drafter_dest, use_config=False)
+        if not d:
+            d, v = find_drafter(new_cfg, model_shard1=m, extra_dirs=[str(drafter_dest), str(model_dest)], configured=False)
+        if not d:
+            # Keep a previously configured valid drafter.
+            od, ov = find_drafter(cfg, model_shard1=m, configured=True)
+            if od and drafter_valid_dir(od):
+                d, v = od, ov or resolve_vocab(new_cfg, od, use_config=True)
+        if d:
+            new_cfg["BEEFAST_DRAFTER_DIR"] = str(d)
+        if v:
+            new_cfg["BEEFAST_DRAFTER_VOCAB"] = str(v)
+    else:
+        d, v = find_drafter(new_cfg, model_shard1=m, configured=True)
+        if d and not new_cfg.get("BEEFAST_DRAFTER_DIR"):
+            new_cfg["BEEFAST_DRAFTER_DIR"] = str(d)
+        if v and not new_cfg.get("BEEFAST_DRAFTER_VOCAB"):
+            new_cfg["BEEFAST_DRAFTER_VOCAB"] = str(v)
+    save_cfg = dict(new_cfg)
+    save_cfg.pop("_CONFIG_PATH", None)
+    for key in CONFIG_KEYS:
+        save_cfg.setdefault(key, "")
+    path, did = save_config(g["config_path"], save_cfg)
+    out("[beefast] Config updated: %s" % path)
+    out("  model  : %s" % (new_cfg.get("BEEFAST_MODEL") or "(not found)"))
+    out("  shard2 : %s" % (new_cfg.get("BEEFAST_MODEL_SHARD2") or "(not found)"))
+    out("  drafter: %s" % (new_cfg.get("BEEFAST_DRAFTER_DIR") or "(not found)"))
+    out("  vocab  : %s" % (new_cfg.get("BEEFAST_DRAFTER_VOCAB") or "(not found)"))
+    if not new_cfg.get("BEEFAST_MODEL") or not new_cfg.get("BEEFAST_MODEL_SHARD2"):
+        out("[beefast] WARNING: model shards were not fully detected under %s; check the folder and run 'beefast config --model-dir %s --write'." %
+            (model_dest, model_dest))
+    out("")
+    out("Next steps: beefast doctor && beefast serve")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# stop / logs / edit-config / version
+# ---------------------------------------------------------------------------
+
+def cmd_stop(args, g):
+    cfg = g["cfg"]
+    rc = stop_keeper(cfg, quiet=False)
+    p = state_paths(cfg)
+    if p["serve_pid"].is_file():
+        try:
+            pid = int(Path(p["serve_pid"]).read_text(encoding="ascii").strip())
+        except Exception:
+            pid = 0
+        if pid and pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGTERM)
+                out("[beefast] sent SIGTERM to recorded serve pid %d." % pid)
+            except Exception as e:
+                out("[beefast] could not signal serve pid %d: %s" % (pid, e))
+        try:
+            Path(p["serve_pid"]).unlink()
+        except Exception:
+            pass
+    return rc
+
+
+def cmd_logs(args, g):
+    cfg = g["cfg"]
+    p = state_paths(cfg)
+    lines = max(1, int(args.lines))
+    targets = []
+    if args.target in ("all", "keeper"):
+        targets.append(("keeper", p["keeper_log"]))
+    if args.target in ("all", "bench"):
+        try:
+            if p["bench"].is_dir():
+                for f in sorted(p["bench"].rglob("*.log"), key=lambda x: x.stat().st_mtime, reverse=True)[:5]:
+                    targets.append(("bench", f))
+        except Exception:
+            pass
+    out("State dir: %s" % p["state"])
+    out("Log dir  : %s" % p["logs"])
+    shown = 0
+    for name, f in targets:
+        if f.is_file():
+            shown += 1
+            out("")
+            out("== %s log: %s ==" % (name, f))
+            out(tail_text(f, lines).rstrip("\n"))
+    if shown == 0:
+        out("No logs found yet. Run 'beefast bench ...' or 'beefast keeper start' first.")
+    return 0
+
+
+def cmd_edit_config(args, g):
+    cfg_path = Path(g["config_path"])
+    if not cfg_path.is_file():
+        g["cfg"]["_CONFIG_PATH"] = str(cfg_path)
+        save_cfg = dict(g["cfg"])
+        save_cfg.pop("_CONFIG_PATH", None)
+        save_config(cfg_path, save_cfg)
+        out("[beefast] Created default config: %s" % cfg_path)
+    editor = os.environ.get("EDITOR") or shutil.which("nano") or shutil.which("vi") or shutil.which("notepad")
+    if not editor:
+        out("No editor found. Edit this file manually: %s" % cfg_path)
+        return 0
+    if not sys.stdin.isatty():
+        out("Non-interactive shell; edit this file manually: %s" % cfg_path)
+        return 0
+    rc = subprocess.run([editor, str(cfg_path)]).returncode
+    if rc == 0:
+        out("[beefast] Config file: %s (re-run 'beefast doctor' to verify)." % cfg_path)
+    return rc
+
+
+def cmd_version(args, g):
+    cfg = g["cfg"]
+    out("beefast CLI %s" % CLI_VERSION)
+    out("repo: %s" % cfg["BEEFAST_REPO"])
+    out("config: %s" % cfg["_CONFIG_PATH"])
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# argparse plumbing
+# ---------------------------------------------------------------------------
+
+def pop_global_option(argv, opt):
+    """Remove --opt VALUE / --opt=VALUE anywhere in argv. Returns (argv, value)."""
+    res = []
+    val = None
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == opt and i + 1 < len(argv):
+            val = argv[i + 1]
+            i += 2
+            continue
+        if a.startswith(opt + "="):
+            val = a.split("=", 1)[1]
+            i += 1
+            continue
+        res.append(a)
+        i += 1
+    return res, val
+
+
+def build_parser():
+    epilog = """Examples:
+  ./install.sh                    build and install BeeFast
+  beefast doctor                  check GPU, binary, model, drafter, keeper
+  beefast fetch                   download model + drafter from Hugging Face
+  beefast serve                   serve on http://127.0.0.1:8094/v1
+  beefast bench decode            tuned decode benchmark (median/peak tok/s)
+  beefast bench prefill           tuned prefill benchmark (vx-prefill, p2p)
+  beefast keeper status           show PLE keeper state
+  beefast config --show-paths     show effective paths
+"""
+    p = argparse.ArgumentParser(
+        prog="beefast",
+        description="BeeFast - easy launcher for the Qwen4-35B-A3B V100 (sm_70) engine.",
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument("--version", action="version", version="beefast CLI %s" % CLI_VERSION)
+    p.add_argument("--config", metavar="FILE", help="config file (default: ~/.config/beefast/config)")
+    sub = p.add_subparsers(dest="command", metavar="<command>")
+
+    # doctor
+    sp = sub.add_parser("doctor", help="check GPUs, driver, binary, model, drafter, keeper, port",
+                        description="Print PASS/WARN/FAIL for the BeeFast setup. Exits 1 if any FAIL.")
+    sp.add_argument("--no-gpu", action="store_true", help="skip GPU/driver checks (or set BEEFAST_NO_GPU=1)")
+    sp.add_argument("--json", action="store_true", help="print machine-readable JSON")
+    sp.set_defaults(func=cmd_doctor)
+
+    sp = sub.add_parser("status", help="alias for 'doctor': show setup health",
+                        description="Alias for 'beefast doctor': print PASS/WARN/FAIL for the BeeFast setup.")
+    sp.add_argument("--no-gpu", action="store_true", help="skip GPU/driver checks (or set BEEFAST_NO_GPU=1)")
+    sp.add_argument("--json", action="store_true", help="print machine-readable JSON")
+    sp.set_defaults(func=cmd_doctor)
+
+    # serve
+    sp = sub.add_parser("serve", help="start the OpenAI-compatible server (foreground)",
+                        description="Start the BeeFast server with the tuned V100 environment. "
+                                    "Starts the PLE keeper first if available and stops it on exit if it started it.")
+    sp.add_argument("--ctx", type=int, default=None, help="context size (default: config BEEFAST_CTX=4096)")
+    sp.add_argument("--port", type=int, default=None, help="port (default: config BEEFAST_PORT=8094)")
+    sp.add_argument("--host", default=None, help="bind address (default: config BEEFAST_HOST=127.0.0.1)")
+    sp.add_argument("--no-drafter", action="store_true", help="do not enable DFlash2 drafter")
+    sp.add_argument("--no-keeper", action="store_true", help="do not start/use the PLE keeper")
+    sp.add_argument("--extra-args", action="append", default=[], metavar='"ARGS"',
+                    help="extra arguments passed to 'vx serve' (quoted string; repeatable)")
+    sp.add_argument("--dry-run", action="store_true", help="print environment and command only")
+    sp.set_defaults(func=cmd_serve)
+
+    # bench
+    sp = sub.add_parser("bench", help="run tuned benchmarks: decode, prefill, or all",
+                        description="Run the tuned BeeFast benchmark commands. Decode prints median/peak tok/s; "
+                                    "prefill prints warm-run summary.")
+    sp.add_argument("kind", nargs="?", default="decode", choices=["decode", "prefill", "all"],
+                    help="benchmark to run (default: decode)")
+    sp.add_argument("--reps", type=int, default=4, help="repetitions: decode --reps, prefill --bench (default: 4)")
+    sp.add_argument("--max-tokens", type=int, default=256, help="decode max generated tokens (default: 256)")
+    sp.add_argument("--out", default=None, help="output JSON (decode), log file (prefill), or directory (all)")
+    sp.add_argument("--ctx", type=int, default=None, help="decode context size (default: config BEEFAST_CTX)")
+    sp.add_argument("--no-keeper", action="store_true", help="do not start/use the PLE keeper")
+    sp.add_argument("--no-drafter", action="store_true", help="decode without the DFlash2 drafter")
+    sp.add_argument("--dense-all", action="store_true", help="prefill: add VX_PF_DENSE_ALL=1 (experimental)")
+    sp.add_argument("--dry-run", action="store_true", help="print environment and commands only")
+    sp.set_defaults(func=cmd_bench)
+
+    # keeper
+    sp = sub.add_parser("keeper", help="manage the optional PLE page-cache keeper",
+                        description="Start, stop, or inspect the PLE keeper that keeps the 11.52 GB PLE shard resident in host RAM.")
+    ksub = sp.add_subparsers(dest="keeper_cmd", metavar="start|stop|status")
+    kp = ksub.add_parser("start", help="start the keeper in the background and wait until resident/locked")
+    kp.add_argument("--threads", type=int, default=8, help="warm-up threads (default: 8)")
+    kp.add_argument("--no-mlock", action="store_true", help="warm pages without mlock (no root needed)")
+    kp.add_argument("--timeout", type=int, default=180, help="seconds to wait for warm/lock (default: 180)")
+    kp.add_argument("--no-wait", action="store_true", help="return immediately after launch")
+    kp.set_defaults(func=cmd_keeper)
+    kp = ksub.add_parser("stop", help="stop the keeper")
+    kp.set_defaults(func=cmd_keeper)
+    kp = ksub.add_parser("status", help="show keeper state (PID, resident percent, lock)")
+    kp.add_argument("--json", action="store_true", help="print JSON")
+    kp.set_defaults(func=cmd_keeper)
+
+    # fetch
+    sp = sub.add_parser("fetch", help="download model and drafter from Hugging Face",
+                        description="Download the tested Swift-Qwen4-35B-A3B VTQ 1.1 4.0bpw upstream-vtq11 model "
+                                    "and DFlash2-B16 drafter into ~/models/beefast (never into the repo).")
+    grp = sp.add_mutually_exclusive_group()
+    grp.add_argument("--model-only", action="store_true", help="download only the model shards")
+    grp.add_argument("--drafter-only", action="store_true", help="download only the drafter")
+    sp.add_argument("--model-dir", default=None, help="model target folder (default: config BEEFAST_MODEL_DIR)")
+    sp.add_argument("--drafter-dir", default=None, help="drafter target folder (default: <model-dir>/dflash2_qwen4)")
+    sp.add_argument("--revision", default=None, help="Hugging Face revision (default: main or BEEFAST_HF_REVISION)")
+    sp.add_argument("--yes", action="store_true", help="do not ask before downloading")
+    sp.add_argument("--no-verify", action="store_true", help="skip SHA256 verification (sizes are still checked)")
+    sp.add_argument("--dry-run", action="store_true", help="show what would be downloaded")
+    sp.set_defaults(func=cmd_fetch)
+
+    # config
+    sp = sub.add_parser("config", help="show or update the BeeFast config",
+                        description="Show effective config. With update flags and --write, save ~/.config/beefast/config.")
+    sp.add_argument("--write", action="store_true", help="write changes to the config file")
+    sp.add_argument("--show-paths", action="store_true", help="print key=value paths only")
+    sp.add_argument("--model-dir", default=None, help="model search folder")
+    sp.add_argument("--drafter-dir", default=None, help="drafter folder")
+    sp.add_argument("--model", default=None, help="explicit shard 1 GGUF path")
+    sp.add_argument("--shard2", default=None, help="explicit shard 2 GGUF path")
+    sp.add_argument("--drafter-vocab", default=None, help="explicit draft vocab file")
+    sp.add_argument("--port", default=None, help="default server port")
+    sp.add_argument("--ctx", default=None, help="default context size")
+    sp.add_argument("--host", default=None, help="default bind address")
+    sp.set_defaults(func=run_config)
+
+    # stop
+    sp = sub.add_parser("stop", help="stop the PLE keeper and any recorded serve process")
+    sp.set_defaults(func=cmd_stop)
+
+    # logs
+    sp = sub.add_parser("logs", help="show log paths and tail recent logs")
+    sp.add_argument("target", nargs="?", default="all", choices=["all", "keeper", "bench"])
+    sp.add_argument("--lines", type=int, default=40, help="lines to tail (default: 40)")
+    sp.set_defaults(func=cmd_logs)
+
+    # edit-config
+    sp = sub.add_parser("edit-config", help="open the config file in $EDITOR")
+    sp.set_defaults(func=cmd_edit_config)
+
+    # version
+    sp = sub.add_parser("version", help="print CLI version and paths")
+    sp.set_defaults(func=cmd_version)
+
+    return p
+
+
+def main(argv=None):
+    if argv is None:
+        argv = sys.argv[1:]
+    argv, cfg_override = pop_global_option(list(argv), "--config")
+    parser = build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as e:
+        return e.code if isinstance(e.code, int) else 0
+    if not getattr(args, "command", None):
+        parser.print_help()
+        return 2
+    config_path = cfg_override or args.config or None
+    try:
+        cfg = load_config(config_path)
+        g = {"cfg": cfg, "config_path": cfg["_CONFIG_PATH"]}
+        rc = args.func(args, g)
+        return int(rc) if isinstance(rc, int) else 0
+    except CliError as e:
+        err("ERROR: %s" % e)
+        return 2
+    except KeyboardInterrupt:
+        err("Interrupted.")
+        return 130
+    except BrokenPipeError:
+        return 0
+    except Exception as e:
+        if truthy_env("BEEFAST_DEBUG"):
+            raise
+        err("ERROR: unexpected failure: %s (set BEEFAST_DEBUG=1 for a traceback)" % e)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

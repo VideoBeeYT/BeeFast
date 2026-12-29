@@ -39,16 +39,25 @@ CMakeFiles/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.egg-info/
+*.egg-info/
 .venv/
 venv/
 
-# Models, drafters, datasets, and other large local files
+# Models, drafters, dumps, firmware, datasets, and other large local files
 *.gguf
+*.ggml
 *.vxd
 *.d2tap
 *.mtphid
 *.vxp
 *.safetensors
+*.rom
+*.bin
 /models/
 /drafters/
 *.part

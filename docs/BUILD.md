@@ -1,21 +1,41 @@
 # Building BeeFast
 
-This document describes how the BeeFast snapshot was built and run on the
-test rig. It is based on the server build notes for the minimal Qwen4 V100
-build (`bee-qwen4`) and the general Volta presets.
+## Easiest path: `./install.sh` + `beefast`
+
+For normal use you do not need to run CMake by hand. From the repository root:
+
+```bash
+./install.sh
+beefast fetch
+beefast doctor
+beefast serve        # or: beefast bench all
+```
+
+`./install.sh` builds the recommended `bee-qwen4` binary (`build-qwen4/vx`)
+and the PLE keeper (unless `--no-keeper`), installs the `beefast` CLI to
+`~/.local/bin/beefast` (or `--prefix DIR` / `--system`), and writes
+`~/.config/beefast/config`. Options: `--help`, `--prefix DIR`, `--system`,
+`--no-keeper`, `--skip-build`, `--model-dir DIR`, `--drafter-dir DIR`,
+`--port N`, `--ctx N`, `--jobs N`, `--yes`. See
+[QUICKSTART.md](QUICKSTART.md) for the complete beginner walkthrough.
+
+The rest of this document covers what `./install.sh` builds, the presets, the
+Qwen4-only cuts, PLE keeper details and manual/advanced builds. It is based on
+the server build notes for the minimal Qwen4 V100 build (`bee-qwen4`) and the
+general Volta presets.
 
 ## Test environment
 
 | Item | Value on the test rig |
 | --- | --- |
 | OS | Ubuntu 24.04 x86_64 |
-| GPU | 2x Tesla V100-PCIE-16GB (`sm_70`) |
+| GPU | 2x Tesla V100-PCIE-16GB (`sm_70`); V100S 32GB is `sm_70` too but untested |
 | CPU | Intel Xeon E5-1650, 6 cores / 12 threads, no AVX2 |
 | RAM | 16 GB host RAM |
 | CUDA | CUDA 12.9 at `/usr/local/cuda-12.9/bin/nvcc` |
 | Host compiler | `/usr/bin/c++` (GCC 13) |
 | Linker | GNU gold (`-fuse-ld=gold`) |
-| Build tool | CMake 3.24+ with Ninja; Python 3 for helper scripts |
+| Build tool | CMake 3.25+ with Ninja; Python 3 for helper scripts |
 | Driver | 580.x branch (580.196.07 on the test rig) |
 
 The presets in `CMakePresets.json` use absolute paths for the CUDA compiler
@@ -36,7 +56,9 @@ All presets use `CMAKE_BUILD_TYPE=Release`, `VX_CUDA=ON`, `VX_CUDA_ARCH=70-real`
 `VX_KV_MODE=f16`, multicall enabled, fatbin compression enabled, and no
 warnings-as-errors (`VX_WERROR=OFF`) on the fork presets.
 
-## Recommended build: minimal Qwen4 binary
+## Recommended manual build: minimal Qwen4 binary
+
+`./install.sh` runs this for you; the manual equivalent is:
 
 ```bash
 cmake --preset bee-qwen4
@@ -150,7 +172,12 @@ The benchmarked model is `Swift-Qwen4-35B-A3B-VTQ-4.0bpw` (VTQ 1.1):
   installed copy) so `qwen4_popularity.txt` and the Qwen4 vocabulary lists are
   found.
 
-The model and drafter are not included in this repository.
+The model and drafter are not included in this repository. Get them with
+`beefast fetch`, or place your own copies locally and run
+`beefast config --model-dir /path/to/model --drafter-dir /path/to/dflash2_qwen4 --write`
+(`beefast config --show-paths` shows the active paths). `beefast doctor` checks
+that the model, PLE shard, drafter vocab and assets are present. Check the
+model/drafter authors' licenses before downloading or redistributing weights.
 
 ## Runtime environment used for benchmarks
 
@@ -193,20 +220,35 @@ Do not enable CUDA graphs on this fork's multi-GPU path unless you have
 verified them for your exact build. `VX_PF_DEBUG_MOE=1` exists as a temporary
 diagnostic for the cuBLAS MoE path and is not needed for normal runs.
 
-## Serving (starting point)
+## Serving
 
-The benchmarks call `vx bench` and `vx-prefill` directly. For an HTTP server,
-a starting point is:
+The supported easy path is the installed CLI:
+
+```bash
+beefast serve                       # default http://127.0.0.1:8094/v1, ctx 4096
+beefast serve --port 8094 --ctx 8192 --host 127.0.0.1
+beefast stop
+beefast logs all --lines 100
+```
+
+`beefast serve` sets the required V100/BeeFast environment, model/drafter,
+assets and keeper state automatically from `~/.config/beefast/config`.
+Flags: `--ctx N`, `--port N`, `--host ADDR`, `--no-drafter`, `--no-keeper`,
+`--extra-args "..."`, `--dry-run` (see `beefast serve --help`). Keep the
+localhost binding unless you intentionally expose the API behind a firewall.
+
+Raw engine fallback (advanced; check `./build-qwen4/vx serve --help` and
+`docs/CLI_AND_ENV.md` for the full flag list):
 
 ```bash
 VX_CPU_ISA=scalar VX_AUTO_VRAM_PLAN=0 VX_ASSETS_DIR="$PWD/assets" \
 ./build-qwen4/vx serve /path/to/Swift-Qwen4-35B-A3B-VTQ-4.0bpw-00001-of-00002.gguf \
   --stages 0,1 --parallel tp_ep --slots 1 --ctx 65536 --no-relax \
-  --host 127.0.0.1 --port 8081
+  --host 127.0.0.1 --port 8094
 ```
 
-Check `./build-qwen4/vx serve --help` and `docs/CLI_AND_ENV.md` for the full
-flag list; serving was not the focus of the published benchmark numbers.
+Serving was not the focus of the published benchmark numbers; see
+[RESULTS.md](RESULTS.md) for benchmark methodology.
 
 ## Triage
 

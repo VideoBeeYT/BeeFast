@@ -147,6 +147,6 @@ optimizations for the Qwen4 VTQ path:
   attribution in [NOTICE.md](NOTICE.md).
 - **License:** upstream code remains MIT (Part 1 of [LICENSE](LICENSE)).
   Original BeeFast additions are under the BeeFast Fork License in Part 2 of
-  [LICENSE](LICENSE): MIT terms plus the Anthropic/Claude exclusion used by
+  [LICENSE](LICENSE): MIT terms plus the Anthropic/Claude limited exclusion used by
   UnderVolta. The exclusion applies to the BeeFast additions only and does not
   change upstream or third-party licenses.

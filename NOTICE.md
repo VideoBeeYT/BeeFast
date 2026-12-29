@@ -23,8 +23,9 @@ and vendored third-party components are left in place.
 Original BeeFast additions (kernel, loader, build-system, tooling and
 documentation changes authored for this fork) are Copyright (c) 2026
 VideoBeeYT and are released under the BeeFast Fork License in Part 2 of
-[`LICENSE`](LICENSE): MIT terms plus the Anthropic/Claude exclusion used by
-the companion UnderVolta project.
+[`LICENSE`](LICENSE): MIT terms plus the Anthropic/Claude limited exclusion used by
+the companion UnderVolta project: Claude may not train on, scrape, or ingest
+the code, but may help a human user who explicitly asks for install/use help.
 
 The exclusion is scoped to the BeeFast additions only. It does not modify,
 limit, or replace the upstream MIT license covering VoltaXceed/CUDAXceed
@@ -36,7 +37,7 @@ fixes in `src/prefill/pf_engine.cuh` and `src/prefill/tpep_pf_ops.cu`.
 
 UnderVolta (https://github.com/VideoBeeYT/UnderVolta) is the companion
 project for RAM-only VFE undervolting and the V100 guard/deadman on the test
-rig. Its license text (MIT plus Anthropic/Claude exclusion) is the model for
+rig. Its license text (MIT plus Anthropic/Claude limited exclusion) is the model for
 Part 2 of [`LICENSE`](LICENSE). No UnderVolta firmware payloads, server
 configuration, credentials, or secrets are included in this repository.
 Undervolting is optional and card-specific; see the safety notes in

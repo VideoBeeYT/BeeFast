@@ -42,10 +42,10 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ======================================================================
-PART 2 - BEEFAST FORK ADDITIONS - MIT + ANTHROPIC/CLAUDE EXCLUSION
+PART 2 - BEEFAST FORK ADDITIONS - MIT + ANTHROPIC/CLAUDE LIMITED EXCLUSION
 ======================================================================
 
-BeeFast Fork License (MIT + Anthropic/Claude Exclusion)
+BeeFast Fork License (MIT + Anthropic/Claude Limited Exclusion)
 
 Copyright (c) 2026 VideoBeeYT
 
@@ -60,20 +60,35 @@ to do so, subject to the following conditions:
 1. The above copyright notice and this permission notice shall be included in
    all copies or substantial portions of the BeeFast Additions.
 
-2. ANTHROPIC / CLAUDE EXCLUSION. Notwithstanding anything else in this Part 2
-   License, no license or right of any kind is granted under this Part 2
-   License to Anthropic PBC, its subsidiaries, affiliates, successors,
+2. ANTHROPIC / CLAUDE LIMITED EXCLUSION. Notwithstanding anything else in
+   this Part 2 License, no license or right of any kind is granted under this
+   Part 2 License to Anthropic PBC, its subsidiaries, affiliates, successors,
    assigns, or any entity acting on their behalf, to use, copy, reproduce,
    modify, merge, publish, distribute, sublicense, sell, train on, evaluate
-   with, or create derivative works of the BeeFast Additions or any portion
-   of them. For the avoidance of doubt, Anthropic PBC and its affiliates may
-   not use the BeeFast Additions in connection with any Claude-branded
-   product or service, or in connection with training, evaluating, or
-   operating any Anthropic AI model or agent. This exclusion does not
-   restrict an individual end user from running the software with whatever
-   general-purpose software or agent tooling the end user chooses. This
-   exclusion does not apply to upstream VoltaXceed/CUDAXceed code or
-   third-party components, which remain under their own licenses.
+   with, scrape, ingest into any dataset or training corpus, or create
+   derivative works of the BeeFast Additions or any portion of them. For the
+   avoidance of doubt, Anthropic PBC and its affiliates may not use the
+   BeeFast Additions in connection with any Claude-branded product or
+   service, or in connection with training, fine-tuning, evaluating, or
+   operating any Anthropic AI model or agent, except as expressly permitted
+   by the next paragraph. This exclusion does not restrict an individual end
+   user from running the software with whatever general-purpose software or
+   agent tooling the end user chooses.
+
+   INSTALLATION / USE ASSISTANCE EXCEPTION. If a human end user explicitly
+   asks Anthropic's Claude assistant (or an Anthropic-branded assistant) for
+   help installing, configuring, troubleshooting, or using the Software,
+   Claude may read and inspect the BeeFast Additions solely as needed to
+   answer that request and assist that user, including quoting or displaying
+   relevant portions of the BeeFast Additions in its response to that user.
+   This exception is limited to responding to that user's explicit request;
+   nothing in this License restricts Claude from providing that requested
+   assistance. It does not permit training, fine-tuning, evaluation, scraping,
+   data
+   collection, ingestion into any dataset or model, or any other use beyond
+   answering the user's request. This exclusion and exception do not apply
+   to upstream VoltaXceed/CUDAXceed code or third-party components, which
+   remain under their own licenses.
 
 THE BEEFAST ADDITIONS ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
 EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF

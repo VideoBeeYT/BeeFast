@@ -225,7 +225,7 @@ diagnostic for the cuBLAS MoE path and is not needed for normal runs.
 The supported easy path is the installed CLI:
 
 ```bash
-beefast serve                       # default http://127.0.0.1:8094/v1, ctx 4096
+beefast serve                       # default http://127.0.0.1:8094/v1, ctx 262144 (256K)
 beefast serve --port 8094 --ctx 8192 --host 127.0.0.1
 beefast stop
 beefast logs all --lines 100

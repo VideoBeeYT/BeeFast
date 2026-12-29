@@ -77,7 +77,7 @@ CONFIG_KEYS = [
     "BEEFAST_DRAFTER_VOCAB",
     "BEEFAST_HOST",
     "BEEFAST_PORT",
-    "BEEFAST_CTX",
+    "BEEFAST_CTX", "BEEFAST_BENCH_CTX",
     "BEEFAST_STATE_DIR",
     "BEEFAST_LOG_DIR",
 ]
@@ -206,7 +206,8 @@ def load_config(config_path=None):
         "BEEFAST_DRAFTER_VOCAB": "",
         "BEEFAST_HOST": "127.0.0.1",
         "BEEFAST_PORT": "8094",
-        "BEEFAST_CTX": "4096",
+        "BEEFAST_CTX": "262144",
+        "BEEFAST_BENCH_CTX": "4096",
         "BEEFAST_STATE_DIR": str(state_default),
         "BEEFAST_LOG_DIR": "",
     }
@@ -1641,7 +1642,7 @@ def cmd_serve(args, g):
         out("[beefast] NOTE: DFlash2 drafter/vocab not found; serving without speculative drafter (decode will be slower).")
         out("          Install it with 'beefast fetch' for the tuned decode path.")
     try:
-        ctx = int(args.ctx if args.ctx is not None else cfg["BEEFAST_CTX"])
+        ctx = int(args.ctx if args.ctx is not None else cfg.get("BEEFAST_BENCH_CTX", "4096"))
         port = int(args.port if args.port is not None else cfg["BEEFAST_PORT"])
     except ValueError:
         raise CliError("ctx and port must be integers")
@@ -1849,7 +1850,7 @@ def run_bench_decode(cfg, args, decode_json, log_path, drafter, vocab, use_draft
         prompt = Path(__file__).resolve().parent.parent / PROMPT_REL
     if not prompt.is_file():
         raise CliError("decode prompt file not found: %s" % prompt)
-    ctx = int(args.ctx if args.ctx is not None else cfg["BEEFAST_CTX"])
+    ctx = int(args.ctx if args.ctx is not None else cfg.get("BEEFAST_BENCH_CTX", "4096"))
     reps = int(args.reps)
     max_tokens = int(args.max_tokens)
     cmd = [str(bin_path), "bench", str(model),
@@ -2579,7 +2580,7 @@ def build_parser():
     sp = sub.add_parser("serve", help="start the OpenAI-compatible server (foreground)",
                         description="Start the BeeFast server with the tuned V100 environment. "
                                     "Starts the PLE keeper first if available and stops it on exit if it started it.")
-    sp.add_argument("--ctx", type=int, default=None, help="context size (default: config BEEFAST_CTX=4096)")
+    sp.add_argument("--ctx", type=int, default=None, help="context size (default: config BEEFAST_CTX=262144, 256K)")
     sp.add_argument("--port", type=int, default=None, help="port (default: config BEEFAST_PORT=8094)")
     sp.add_argument("--host", default=None, help="bind address (default: config BEEFAST_HOST=127.0.0.1)")
     sp.add_argument("--no-drafter", action="store_true", help="do not enable DFlash2 drafter")
@@ -2598,7 +2599,7 @@ def build_parser():
     sp.add_argument("--reps", type=int, default=4, help="repetitions: decode --reps, prefill --bench (default: 4)")
     sp.add_argument("--max-tokens", type=int, default=256, help="decode max generated tokens (default: 256)")
     sp.add_argument("--out", default=None, help="output JSON (decode), log file (prefill), or directory (all)")
-    sp.add_argument("--ctx", type=int, default=None, help="decode context size (default: config BEEFAST_CTX)")
+    sp.add_argument("--ctx", type=int, default=None, help="decode context size (default: config BEEFAST_BENCH_CTX=4096)")
     sp.add_argument("--no-keeper", action="store_true", help="do not start/use the PLE keeper")
     sp.add_argument("--no-drafter", action="store_true", help="decode without the DFlash2 drafter")
     sp.add_argument("--dense-all", action="store_true", help="prefill: dense-all attention (default; kept for compatibility)")

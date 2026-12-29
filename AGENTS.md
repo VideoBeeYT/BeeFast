@@ -186,7 +186,7 @@ switch flags (`--stage-link host` decode vs `p2p` prefill, `VX_TP_HOST_FP16=0`,
 
 ## Target status
 
-- Prefill target 6,000 tok/s (4K): **not reached** (5,757 tok/s, 82%).
+- Prefill target 6,000 tok/s (4K): **not reached** (5,757 tok/s, 96%).
 - Decode target 500 tok/s: **not reached** (403.8 median / 422.1 peak, ~81%).
 - Results are for one rig/card pair only; V100S is untested; see
   `docs/RESULTS.md` and `docs/BUILD.md` before changing anything.

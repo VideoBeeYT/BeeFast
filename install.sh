@@ -43,7 +43,7 @@ Options:
   --model-dir DIR    Model folder to search for the Swift Qwen4 VTQ shards
   --drafter-dir DIR  DFlash2-B16 drafter folder
   --port N           Default server port stored in config (default: 8094)
-  --ctx N            Default context size stored in config (default: 4096)
+  --ctx N            Default serve context size stored in config (default: 262144, 256K)
   --jobs N           Parallel build jobs for ninja (default: 6; env BEEFAST_JOBS)
   --yes, -y          Non-interactive / assume yes (install never prompts)
   --help, -h         Show this help and exit
@@ -511,7 +511,7 @@ printf '  keeper  : %s\n' "$KEEPER_STATUS"
 printf '  CLI     : %s -> %s\n' "$CLI_TARGET" "$REPO/scripts/beefast"
 printf '  config  : %s\n' "$CONFIG_PATH"
 printf '  port    : %s\n' "${CFG_PORT:-8094}"
-printf '  ctx     : %s\n' "${CFG_CTX:-4096}"
+printf '  ctx     : %s\n' "${CFG_CTX:-262144}"
 if [ -n "$CFG_MODEL" ]; then
   printf '  model   : %s\n' "$CFG_MODEL"
 else

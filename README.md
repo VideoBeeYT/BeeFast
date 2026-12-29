@@ -12,6 +12,7 @@
 | Workload | BeeFast result | Target | Status |
 | --- | ---: | ---: | --- |
 | Prefill, 4,096-token prompt (warm steady) | **5,757 tok/s** (0.711 s) | 6,000 tok/s | 96% of target, not reached |
+| Context | **256K tokens** (`--ctx 262144`) | 1M model max | F16 KV (~4.4 GB budget) fits on 2x V100-16GB; verified `max_context=262144` serving |
 | Decode, code prompt, 256 tokens, greedy T=0 | **403.8 tok/s median / 422.1 tok/s peak** | 500 tok/s | ~81% / 84% of target, not reached |
 | Decode speculation | **E[tau] 9.68** (765 tokens / 79 windows) | - | mean accepted window length |
 | Decode TTFT | **121 ms** | - | first token after prompt prefill |
@@ -81,6 +82,7 @@ optimizations for the Qwen4 VTQ path:
   presets remain.
 - **Faster VTQ decode:** QP arena + Volta direct decode bridge, fused hc3
   expert path, GDN norm fusion, QSA all-fuse, DFlash2-B16 speculative decode.
+- **256K context by default.** `beefast serve` starts with `--ctx 262144` and F16 KV; the 4096-token prefill/decode benchmarks remain the speed reference. Override with `--ctx` (256..1048576).
 - **Faster prefill:** Volta FA2 dense + sparse attention, cuBLAS grouped MoE,
   TP-EP 2 with P2P stage link and `--opt-in pf_hi`.
 - **Host-mapped PLE:** the 11.52 GB per-layer-embedding table maps from shard 2

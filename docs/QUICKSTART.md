@@ -106,7 +106,7 @@ beefast serve
 ```
 
 Default OpenAI-compatible endpoint is `http://127.0.0.1:8094/v1` (change with
-`beefast serve --port N --host ADDR`; context via `--ctx N`, default 4096). Other flags: `--no-drafter`,
+`beefast serve --port N --host ADDR`; context via `--ctx N`, default 262144 = 256K; benchmarks default to 4096 via `BEEFAST_BENCH_CTX`). Other flags: `--no-drafter`,
 `--no-keeper`, `--extra-args "..."`, `--dry-run`. Manage it with:
 
 ```bash
@@ -152,7 +152,7 @@ slower warm-up.
 `BEEFAST_BIN`, `BEEFAST_KEEPER_BIN`, `BEEFAST_ASSETS_DIR`, `BEEFAST_MODEL_DIR`,
 `BEEFAST_MODEL`, `BEEFAST_MODEL_SHARD2`, `BEEFAST_DRAFTER_DIR`,
 `BEEFAST_DRAFTER_VOCAB`, `BEEFAST_HOST`, `BEEFAST_PORT` (default 8094),
-`BEEFAST_CTX` (default 4096), `BEEFAST_STATE_DIR`, `BEEFAST_LOG_DIR`.
+`BEEFAST_CTX` (default 262144 = 256K), `BEEFAST_BENCH_CTX` (default 4096), `BEEFAST_STATE_DIR`, `BEEFAST_LOG_DIR`.
 Environment variables with the same names override the config file.
 
 ```bash

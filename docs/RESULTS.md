@@ -17,6 +17,10 @@ The targets of 6,000 tok/s prefill and 500 tok/s decode on this 2x V100-16GB
 rig are **not yet reached**. BeeFast is under active development; treat every
 number as one data point on one rig, not a guarantee.
 
+## Context support
+
+- **256K context verified on 2x V100-16GB**: `vx serve --ctx 262144 --kv f16` reports `max_context=262144`, `KV-BUDGET kv_total=4.40 GB`, VRAM use ~12.1 GB (GPU0) / ~13.4 GB (GPU1) after load, and a short request completed. Default `beefast serve` context is 262144; speed benchmarks below use 4096 tokens so numbers stay comparable. `--ctx` accepts 256..1048576 (model supports 1M).
+
 ## Test rig
 
 | Component | Details |

@@ -73,5 +73,4 @@ Then run `verify`/smoke tests and record benchmark numbers with the protocol in
 
 By contributing, you agree that upstream portions remain under the upstream
 MIT license and original BeeFast additions are licensed under the BeeFast
-Fork License in Part 2 of `LICENSE` (MIT terms plus the Anthropic/Claude
-exclusion described in `NOTICE.md`).
+Fork License (MIT) in Part 2 of `LICENSE`.

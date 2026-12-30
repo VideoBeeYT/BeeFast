@@ -4,6 +4,15 @@ All notable changes to BeeFast are documented here. Versions use semantic
 versioning and every release has a matching git tag and GitHub Release; see
 [docs/VERSIONS.md](docs/VERSIONS.md) for the progress table.
 
+## Unreleased
+
+### Fixed
+
+- `beefast serve` now passes `--stage-link host`, like `beefast bench decode`.
+- `--stage-link auto` checks the P2P preconditions before building TP-EP
+  stages, so a host fallback no longer leaves decode several times slower.
+- The Linux BAR1 precheck accepts the `0x` prefix used in sysfs `resource`.
+
 ## 0.3.0 - 2026-12-29
 
 ### Highlights

@@ -30,6 +30,21 @@ driver, cooling, ambient and model revisions. Full methodology, flags,
 command lines and earlier baseline history: [docs/RESULTS.md](docs/RESULTS.md).
 Engine overview diagram: [assets/architecture.png](assets/architecture.png).
 
+## Concurrent agents (measured, 4 slots)
+
+`vx serve` supports continuous multi-slot batching with `--slots 4 --max-active 4 --rows 64`. On the reference 2x V100-16GB rig (f16 KV, 4x64K ctx, `VX_KV_POOL_PAGES=4096`, stock KO DFlash2-B16, greedy, `--no-reuse`, HTTP streaming, 128 output tokens):
+
+| Agents | Best code prompt: combined decode tok/s | per-agent tok/s | Worst agent/prose: combined decode tok/s | per-agent tok/s |
+|---:|---:|---:|---:|---:|
+| 1 | 228.1 | 228.1 | 120.8 | 120.8 |
+| 2 | 415.4 | 194.4 | 209.4 | 99.5 |
+| 3 | 412.4 | 124.7 | 257.5 | 82.0 |
+| 4 | **487.3** | 105.4 | **292.1** | 67.4 |
+
+Combined = sum of output tokens across all active streams over their overlapping decode window. At 4 agents best-case combined decode is ~487 tok/s (E2E 333.5 tok/s; mean TTFT 307 ms) vs 292 tok/s worst-case (E2E 221.4; TTFT 359 ms). Agent/prose draft acceptance is the main limiter (~2.6-3 tokens/window vs ~8-10 on code). Peak VRAM ~12.6 GiB GPU0 / ~14.0 GiB GPU1. q4 KV is experimental-only and was not tested.
+
+Context/prefill sweep (partial f16, N=4): measured `vx serve` prefill is only ~0.7-1.1k tok/s on long synthetic prompts (the 6,055 tok/s headline is the dedicated `vx-prefill` benchmark, not normal HTTP prefilling), so long-prompt TTFT is dominated by serial prefill (16 s mean at 4K prompt, 42 s at 16K, 83 s at 32K for 4 agents). Full tables, commands, per-agent context limits (4 agents: 64K f16, 128K i8; q4 experimental only) and next steps from 1CatRT (shared KV pool/max-concurrency, prefill lane, prefix reuse) are in [docs/CONCURRENCY.md](docs/CONCURRENCY.md).
+
 ## Quick start (3 commands)
 
 **Recommended:** skip manual setup and give this repo + [AGENTS.md](AGENTS.md) to **Codex**, **Claude Code**, or **OpenCode DeepSeek** — ask it to install and verify BeeFast step by step. The manual path is below.

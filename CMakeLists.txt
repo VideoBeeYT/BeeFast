@@ -803,8 +803,7 @@ if(VX_CUDA)
   if(VX_QWEN4_ONLY)
     list(REMOVE_ITEM _VX_VXCUDA_SOURCES
       src/gpu/engine_kcheck.cu
-      src/gpu/qwen4_fitq2_engine.cu
-      src/vision/vision_cuda.cu)
+      src/gpu/qwen4_fitq2_engine.cu)
   endif()
   add_library(vxcuda STATIC ${_VX_VXCUDA_SOURCES})
   target_compile_definitions(vxcuda PRIVATE VX_HAVE_CUDA=1)

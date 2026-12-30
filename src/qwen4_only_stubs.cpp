@@ -68,10 +68,4 @@ int run_cli_prefill(const gguf::ModelFiles&, const model::ModelBinding&, const s
 int run_cli_kcheck(const gguf::ModelFiles&, const model::ModelBinding&, const std::map<std::string, std::string>&) { return unsupported_cli("qwen4 FITQ2 kcheck"); }
 }  // namespace qwen4_fitq2
 
-#ifdef VX_HAVE_CUDA
-namespace vision {
-void init_cuda_vision_backend() {}
-bool cuda_vision_has_device() { return false; }
-}  // namespace vision
-#endif
 }  // namespace vx

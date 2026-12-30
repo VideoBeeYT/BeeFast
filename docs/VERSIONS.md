@@ -38,3 +38,4 @@ measured results below. The machine-readable current version is [VERSION](../VER
 | Load time | faster startup | ~134-140 s prefill / ~164-177 s decode+serve cold | parallel rank load + ordered expert prefetch proposed |
 | Easy updates | one-command update | manual git pull + rebuild | design report ready (`UPDATER_INVESTIGATION`); not yet in CLI |
 | Drafter | higher E[tau] | E[tau] 9.68 (KO B16); Swift B8 tested 5.88 | DFlash2 retrain on 2x RTX PRO 6000 in progress (community) |
+| More models | broader model support | Qwen4-35B-A3B only today | More model support coming soon |

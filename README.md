@@ -24,6 +24,8 @@
 is reached**; the next stretch targets (6,500 tok/s prefill, 500 tok/s decode,
 1M context) are **not yet reached**.
 
+**Model support:** currently built specifically for **Qwen4-35B-A3B**. **Support for more models is coming soon.**
+
 ## 📊 Current headline results
 
 | Workload | BeeFast result | Target | Status |

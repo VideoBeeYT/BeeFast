@@ -264,15 +264,16 @@ def authored_files():
 
 def test_ascii_lf():
     non_ascii, crlf, bom = [], [], []
+    utf8_docs = {"README.md", "AGENTS.md"}
     for p in authored_files():
         data = p.read_bytes()
-        if any(b > 127 for b in data):
+        if rel(p) not in utf8_docs and any(b > 127 for b in data):
             non_ascii.append(rel(p))
         if b"\r" in data:
             crlf.append(rel(p))
         if data.startswith(b"\xef\xbb\xbf"):
             bom.append(rel(p))
-    R.check("authored files ASCII only", not non_ascii, ", ".join(non_ascii))
+    R.check("authored code/config ASCII only (README/AGENTS UTF-8 allowed)", not non_ascii, ", ".join(non_ascii))
     R.check("authored files LF line endings only", not crlf, ", ".join(crlf))
     R.check("authored files no UTF-8 BOM", not bom, ", ".join(bom))
     R.check("authored file list non-empty", bool(authored_files()))

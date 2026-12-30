@@ -17,6 +17,7 @@
 #include <format>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <sstream>
 #include <thread>
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
@@ -676,9 +677,69 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
   // S3 owns the effective policy/grade decision. Every multi-stage PP/mixed load prepares actual records first;
   // pure TP+EP (single or chained groups with no S3 stages) loads each rank's disjoint [ep_lo, ep_hi) slice directly.
   const bool prepare_pipeline = (n > 1 && !all_tp_ep);
+  {
+    const char* e_tr = std::getenv("VX_LOAD_TRACE");
+    if (e_tr && *e_tr && std::atoi(e_tr) != 0)
+      std::fprintf(stderr, "[loadtrace] MultiEngine enter: ranks=%d tp_ep_mode=%d prepare_pipeline=%d t=%.2f s\n", n, (int)tp_ep_mode, (int)prepare_pipeline, now_s() - t0);
+  }
+  const double t_rank_loop0 = now_s();
   bool requires_parent = false, has_identity = false;
   std::vector<offload::loss::StagePlanRecord> stage_plans;
   if (prepare_pipeline) stage_plans.reserve(cfg_.stages.size());
+  // VX_PAR_LOAD=1 (default): pure TP+EP ranks are independent engines on independent devices; constructing
+  // them one after another serializes two cold SSD reads plus two single-threaded expert packs. Build them
+  // concurrently (one thread per rank, each engine sets its own cudaSetDevice in its constructor).
+  // VX_PAR_LOAD=0 restores the sequential loop; load_gap_s>0 also keeps the staggered loop.
+  bool par_rank_load = false;
+  if (!prepare_pipeline && all_tp_ep && n > 1 && cfg_.load_gap_s <= 0.0) {
+    const char* e_par = std::getenv("VX_PAR_LOAD");
+    par_rank_load = !(e_par && *e_par && std::atoi(e_par) == 0);
+  }
+  if (par_rank_load) {
+    st_.resize(static_cast<size_t>(n));
+    std::vector<std::exception_ptr> errs(static_cast<size_t>(n));
+    std::mutex print_mu;
+    std::vector<std::thread> threads;
+    threads.reserve(static_cast<size_t>(n));
+    // Tell the engines they are loading in parallel so auto-sized host caches (PLE direct row cache) split the
+    // same free-RAM headroom instead of each claiming the full amount.
+    {
+      const std::string par_n = std::to_string(n);
+#if defined(_WIN32)
+      _putenv_s("VX_LOAD_PAR_N", par_n.c_str());
+#else
+      ::setenv("VX_LOAD_PAR_N", par_n.c_str(), 1);
+#endif
+    }
+    for (int k = 0; k < n; ++k) {
+      threads.emplace_back([&, k]() {
+        const StageSpec& s = cfg_.stages[static_cast<size_t>(k)];
+        const gpu::Config& sc = stage_configs[static_cast<size_t>(k)];
+        const double ts = now_s();
+        double dt = 0.0;
+        try {
+          auto eng = std::make_unique<gpu::Engine>(mf, mb, sc);
+          st_[static_cast<size_t>(k)] = std::move(eng);
+        } catch (...) {
+          errs[static_cast<size_t>(k)] = std::current_exception();
+        }
+        dt = now_s() - ts;
+        std::lock_guard<std::mutex> lk(print_mu);
+        std::printf("s7: %s %d (device %d, layers [%d, %d)) loaded in %.1f s%s\n",
+                    tp_ep_mode ? "tp_ep rank" : "stage", k, s.device, s.layer_begin, s.layer_end, dt,
+                    errs[static_cast<size_t>(k)] ? " [FAILED]" : "");
+        std::fflush(stdout);
+      });
+    }
+    for (auto& th : threads) if (th.joinable()) th.join();
+#if defined(_WIN32)
+    _putenv_s("VX_LOAD_PAR_N", "");
+#else
+    ::unsetenv("VX_LOAD_PAR_N");
+#endif
+    for (int k = 0; k < n; ++k)
+      if (errs[static_cast<size_t>(k)]) std::rethrow_exception(errs[static_cast<size_t>(k)]);
+  } else
   for (int k = 0; k < n; ++k) {
     if (!prepare_pipeline && k > 0 && cfg_.load_gap_s > 0) {
       std::printf("s7: %.0f s pause before loading %s %d\n", cfg_.load_gap_s, tp_ep_mode ? "tp_ep rank" : "stage", k);
@@ -704,6 +765,11 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
                 tp_ep_mode ? "tp_ep rank" : "stage", k, s.device, s.layer_begin, s.layer_end,
                 prepare_pipeline ? "prepared" : "loaded", now_s() - ts);
     std::fflush(stdout);
+  }
+  {
+    const char* e_tr = std::getenv("VX_LOAD_TRACE");
+    if (e_tr && *e_tr && std::atoi(e_tr) != 0)
+      std::fprintf(stderr, "[loadtrace] MultiEngine rank loop done: %.2f s wall (rank sum %.2f s)\n", now_s() - t_rank_loop0, now_s() - t0);
   }
   if (prepare_pipeline) {
     std::shared_ptr<const offload::loss::ProtectedMask> parent;
@@ -899,6 +965,11 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
     }
   }
   t_load_ = now_s() - t0;
+  {
+    const char* e_tr = std::getenv("VX_LOAD_TRACE");
+    if (e_tr && *e_tr && std::atoi(e_tr) != 0)
+      std::fprintf(stderr, "[loadtrace] MultiEngine ctor total (load+links+pools): %.2f s\n", t_load_);
+  }
   } catch (...) {
     group_pools_.clear();
     const auto original = std::current_exception();

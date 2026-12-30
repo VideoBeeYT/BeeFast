@@ -164,6 +164,9 @@ struct LayerW {
   int64_t slab_gu = 0, slab_down = 0, down_row = 0, blob = 0;
   int64_t slab_gu_full = 0, slab_down_full = 0, down_row_full = 0;
   const uint8_t *gate_host = nullptr, *up_host = nullptr, *down_host = nullptr;
+  // VX_LOAD_PREFETCH: source tensor file locations (shard + data-section offset) for page-cache readahead.
+  int gate_shard = -1, up_shard = -1, down_shard = -1;
+  uint64_t gate_off = 0, up_off = 0, down_off = 0;
 };
 
 struct Seg {
@@ -300,6 +303,16 @@ struct Engine::Impl {
   double link_gbs = 0;
   double link_d2h_gbs = 0;
   double t_load = 0;
+  // VX_LOAD_TRACE=1 diagnostics: per-phase load timings (no effect unless the env var is set).
+  double tr_t0 = 0, tr_prev = 0;
+  bool tr_on = false;
+  void load_trace_mark(const char* what) {
+    if (!tr_on) return;
+    const double now = now_s();
+    std::fprintf(stderr, "[loadtrace] dev=%d %-20s +%6.2f s  (cum %6.2f s)\n", cfg.device, what, now - tr_prev, now - tr_t0);
+    std::fflush(stderr);
+    tr_prev = now;
+  }
   std::string place_note;
   std::string ledger_note;
   mutable std::map<std::tuple<std::string, std::string, uint32_t>, std::map<int, Precision>> used;  // (op, impl, format) -> R -> grade
@@ -1732,6 +1745,8 @@ struct Engine::Impl {
       ~ConstructionGuard() { if (engine) engine->destroy_runtime(); }
     } construction{this};
     const double t0 = now_s();
+    tr_t0 = t0; tr_prev = t0;
+    { const char* e_tr = std::getenv("VX_LOAD_TRACE"); tr_on = e_tr && *e_tr && std::atoi(e_tr) != 0; }
     const auto& hp = mb.hp;
     VX_CK(cudaSetDevice(cfg.device));
     device_valid_ = true;
@@ -2243,6 +2258,8 @@ struct Engine::Impl {
       w.gate_host = mf.tensor_data(*tg);
       w.up_host = mf.tensor_data(*tu);
       w.down_host = mf.tensor_data(*td);
+      w.gate_shard = tg->shard; w.up_shard = tu->shard; w.down_shard = td->shard;
+      w.gate_off = tg->abs_offset; w.up_off = tu->abs_offset; w.down_off = td->abs_offset;
     }
     if (last_stage || (tp_dense_active && le == hp.n_layer)) {
       hc("output_hc", false, hc_out);
@@ -2315,13 +2332,17 @@ struct Engine::Impl {
       if (ple_rows * ple_dim != D.H) fail("gpu: PLE {} rows x {} != n_embd", ple_rows, ple_dim);
       if ((ple_kernel - 1) * ple_ngram != 9) fail("gpu: the PLE ring assumes 9 history slots");
     }
+    load_trace_mark("bind/registry");
     upload_dense(!defer_load);  // prepare reserves/binds the exact arena without reading dense payload pages
+    load_trace_mark("upload_dense");
     D.vocab = tp_dense_active ? full_vocab : (last_stage ? head.nrows : static_cast<int>(te->shape.at(1)));
     D_full.vocab = D.vocab;
     if (ple_layer >= 0 && (ple_ngram - 1) * ple_heads_per != ple_rows)
       fail("gpu: PLE {} n-gram orders x {} heads != {} rows per token", ple_ngram - 1, ple_heads_per, ple_rows);
     alloc_state();
+    load_trace_mark("alloc_state");
     alloc_buffers();
+    load_trace_mark("alloc_buffers");
     {  // state/buffer ledger for this configuration next to what was allocated
       plan::StateConfig sc;
       sc.ctx = D.max_pages * D.page;
@@ -2380,9 +2401,12 @@ struct Engine::Impl {
         }
       }
     }
+    load_trace_mark("probe_link_hbm");
     plan_prefill_workspace();
+    load_trace_mark("plan_prefill_ws");
     for (const Track* t : active)
       if (t->prepare) t->prepare(*this);
+    load_trace_mark("tracks_prepare");
     if (defer_load) prepare_placement();
     else finish_load();
     t_load = now_s() - t0;
@@ -2446,12 +2470,17 @@ struct Engine::Impl {
       const double ple_table_gb = static_cast<double>(ple_tensor->nbytes) / 1e9;
       const double headroom_gb = std::max(0.0, avail_gb - margin_gb);
       if (!cfg.ple_cache_explicit) {
+        // VX_LOAD_PAR_N>0: several ranks load concurrently in one process (VX_PAR_LOAD) and all read the same
+        // free-RAM headroom; each takes only its share so the caches cannot together exhaust host RAM.
+        int par_n = 1;
+        if (const char* pn = std::getenv("VX_LOAD_PAR_N"); pn && *pn) par_n = std::max(1, std::atoi(pn));
+        const double share = 1.0 / static_cast<double>(par_n);
         if (!s3_tier_ssd && !s3_ram_capped && headroom_gb > 2.0) {
-          cfg.ple_cache_gb = std::clamp(headroom_gb * 0.5, std::max(0.5, cfg.ple_cache_gb), std::min(ple_table_gb, 24.0));
+          cfg.ple_cache_gb = std::clamp(headroom_gb * 0.5 * share, std::max(0.35, cfg.ple_cache_gb), std::min(ple_table_gb, 24.0));
         } else if (headroom_gb > 1.0) {
           // VoltaXceed#73: even under RAM-capped/SSD-tiered expert offload, size the hot-row PLE cache
           // from actual remaining host RAM headroom (measured after expert placement) rather than stranding at 0.5 GB.
-          cfg.ple_cache_gb = std::clamp(headroom_gb * 0.65, std::max(0.5, cfg.ple_cache_gb), std::min(ple_table_gb, 24.0));
+          cfg.ple_cache_gb = std::clamp(headroom_gb * 0.65 * share, std::max(0.35, cfg.ple_cache_gb), std::min(ple_table_gb, 24.0));
         }
       }
       if (headroom_gb < 2.0 && ple_table_gb > 4.0 && cfg.ple_cache_gb < 2.0) {
@@ -2524,6 +2553,7 @@ struct Engine::Impl {
     VX_CK(cudaSetDevice(cfg.device));
     kern::set_fast_fp32_math_device(fast_fp32_math_flag() != 0);
     upload_dense();
+    load_trace_mark("finish:upload_dense");
     if (P.kv_mode == KvMode::F16) record_lossy("kv_fp16");
     else if (P.kv_mode == KvMode::K32V16) record_lossy("kv_k32");
     else if (P.kv_mode == KvMode::Int8) record_lossy("kv_int8");
@@ -2542,9 +2572,12 @@ struct Engine::Impl {
         if (!placed && t->place) placed = t->place(*this);
     if (placement_track && !placed) fail("gpu: prepared placement owner did not load its sealed plan");
     if (!placed) place_experts();
+    load_trace_mark("place_experts");
     resolve_ple_residency();
+    load_trace_mark("resolve_ple");
     for (const Track* t : active)
       if (t->on_load) t->on_load(*this);
+    load_trace_mark("tracks_on_load");
     // What load read through the file mappings (dense upload, pool fill) is not kept resident by this process;
     // with Config::drop_file_cache the file's page cache is dropped too (whole RAM cap, run alone).
     // Shards holding ranges advised WILLNEED (such as auto RAM-resident PLE) keep those ranges mapped.
@@ -2553,12 +2586,14 @@ struct Engine::Impl {
       for (const auto& sh : mf.shards()) sh.map.drop_cache(cfg.drop_file_cache);
     }
     capture_graphs();
+    load_trace_mark("capture_graphs");
     if (cfg.sel.mode != Mode::Exact && hc3_active) {
       const Entry* hc3e = reg.find("hc3_expert", kAnyFormat, 1, cfg.card, cfg.sel);
       if (hc3e && hc3e->grade(1) == Precision::Lossy) record_lossy("hc3-int8");
     }
     if (cfg.spec_stage && s7_opt_env()) after_capture();
     else if (!cfg.spec_stage && !cfg.loss_workspace_bytes && !cfg.loss_mtp_bytes) after_capture();
+    load_trace_mark("after_capture");
     load_ready = true;
   }
 
@@ -3940,18 +3975,83 @@ struct Engine::Impl {
           }
         }
       };
-      for (const auto& bd : vram.admitted()) {
-        const LayerW& w = L[bd.item.layer];
-        const int e = bd.item.id;
+      // Expert tensors are read from the shard mapping by this loop. StaticMarket::admitted() is ordered by
+      // (per-byte value, expert id, layer): with equal bids that is expert-major across all layers, so packing in
+      // admission order walks 40 layers x 3 tensors (120 distant offsets) in 0.45-0.55 MB steps and defeats the
+      // kernel's sequential readahead on the single shard mapping. The arena layout is private (indices are
+      // published through d_vram_ptr after this loop), so pack in file order instead: layer by layer, experts
+      // ascending (contiguous per tensor). VX_LOAD_PREFETCH additionally asks the kernel to read the next
+      // layer's three contiguous tensor slices ahead of the pack loop (MADV_WILLNEED via the shard mapping).
+      bool pf_on = false;
+      {
+        const char* e_pf = std::getenv("VX_LOAD_PREFETCH");
+        if (e_pf && *e_pf) pf_on = std::atoi(e_pf) != 0;
+#if defined(__linux__)
+        else pf_on = true;
+#endif
+      }
+      // VX_LOAD_REVERSE=1 packs layers high->low. VX_LOAD_ALT_ORDER=1 alternates direction between launches (state
+      // file under ~/.cache/voltaxceed) so the page cache left by the previous launch (the tail of its scan) is
+      // read first, before new reads can evict it.
+      bool reverse_layers = false;
+      {
+        const char* e_rev = std::getenv("VX_LOAD_REVERSE");
+        if (e_rev && *e_rev && std::atoi(e_rev) != 0) reverse_layers = true;
+        const char* e_alt = std::getenv("VX_LOAD_ALT_ORDER");
+        if (e_alt && *e_alt && std::atoi(e_alt) != 0) {
+          if (const char* h = std::getenv("HOME"); h && *h) {
+            const std::string p = std::string(h) + "/.cache/voltaxceed/load_alt_dir";
+            int state = 0;
+            { std::ifstream fi(p.c_str()); fi >> state; }
+            reverse_layers = (state & 1) != 0;
+            std::ofstream fo(p.c_str(), std::ios::trunc);
+            if (fo) fo << (reverse_layers ? 0 : 1) << "\n";
+          }
+        }
+      }
+      auto advise_layer = [&](int l) {
+        if (!pf_on) return;
+        const LayerW& w = L[static_cast<size_t>(l)];
+        if (w.exp_tp || w.gate_host == nullptr || w.slab_gu <= 0 || w.slab_down <= 0) return;  // per-expert slices, not contiguous
+        const int e_lo = (cfg.ep_world > 1 && cfg.ep_rank >= 0 && cfg.ep_rank < cfg.ep_world)
+                             ? (cfg.ep_rank * E) / cfg.ep_world : 0;
+        const int e_hi = (cfg.ep_world > 1 && cfg.ep_rank >= 0 && cfg.ep_rank < cfg.ep_world)
+                             ? ((cfg.ep_rank + 1) * E) / cfg.ep_world : E;
+        if (e_hi <= e_lo) return;
+        const auto advise = [&](int sh, uint64_t tab, int64_t slab) {
+          if (sh < 0 || sh >= static_cast<int>(mf.shards().size()) || slab <= 0) return;
+          const uint64_t off = tab + static_cast<uint64_t>(e_lo) * static_cast<uint64_t>(slab);
+          const uint64_t len = static_cast<uint64_t>(e_hi - e_lo) * static_cast<uint64_t>(slab);
+          mf.shards()[static_cast<size_t>(sh)].map.advise_willneed(off, len);
+        };
+        advise(w.gate_shard, w.gate_off, w.slab_gu);
+        advise(w.up_shard, w.up_off, w.slab_gu);
+        advise(w.down_shard, w.down_off, w.slab_down);
+      };
+      std::vector<int> layer_order;
+      layer_order.reserve(L.size());
+      for (int l = 0; l < NL; ++l) layer_order.push_back(l);
+      if (reverse_layers) std::reverse(layer_order.begin(), layer_order.end());
+      if (!layer_order.empty()) advise_layer(layer_order[0]);
+      for (size_t li = 0; li < layer_order.size(); ++li) {
+        const int l = layer_order[li];
+        if (li + 1 < layer_order.size()) advise_layer(layer_order[li + 1]);
+        const LayerW& w = L[static_cast<size_t>(l)];
+        if (w.gate_host == nullptr) continue;
+        const int e_lo = w.exp_tp ? 0 : ep_lo;
+        const int e_hi = w.exp_tp ? E : ep_hi;
         const size_t b16 = static_cast<size_t>(round_up(w.blob, 16));
-        if (fill + b16 > bounce) flush();
-        if (!fill) dst0 = off;
-        pack_expert(w, e, bg.hb[cur] + fill);
-        if (b16 > static_cast<size_t>(w.blob))
-          std::memset(bg.hb[cur] + fill + w.blob, 0, b16 - static_cast<size_t>(w.blob));
-        vptr[static_cast<size_t>(bd.item.layer) * E + e] = reinterpret_cast<uint64_t>(expert_arena + off);
-        fill += b16;
-        off += static_cast<uint64_t>(b16);
+        for (int e = e_lo; e < e_hi; ++e) {
+          if (!vram.resident({mem::ItemKind::Expert, l, e})) continue;
+          if (fill + b16 > bounce) flush();
+          if (!fill) dst0 = off;
+          pack_expert(w, e, bg.hb[cur] + fill);
+          if (b16 > static_cast<size_t>(w.blob))
+            std::memset(bg.hb[cur] + fill + w.blob, 0, b16 - static_cast<size_t>(w.blob));
+          vptr[static_cast<size_t>(l) * E + e] = reinterpret_cast<uint64_t>(expert_arena + off);
+          fill += b16;
+          off += static_cast<uint64_t>(b16);
+        }
       }
       flush();
       VX_CK(cudaStreamSynchronize(st));

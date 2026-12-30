@@ -1032,7 +1032,6 @@ def env_for_serve(cfg, drafter, vocab, use_drafter):
         "VX_VOLTA_VTQ_DIRECT": "1",
         "VX_GDN_FUSE_NORM": "1",
         "VX_QSA_ALL_FUSE": "1",
-        "VX_MMAP_PREFETCH": "0",
         "VX_DECODE_PHASES": "1",
     })
     for key in ("VX_PF_MOE_ZEROSYNC", "VX_PF_FA2_DENSE", "VX_PF_FA2_SPARSE",
@@ -1052,7 +1051,6 @@ def env_for_decode(cfg, drafter, vocab, use_drafter):
         "VX_GDN_FUSE_NORM": "1",
         "VX_QSA_ALL_FUSE": "1",
         "VX_DECODE_PHASES": "1",
-        "VX_MMAP_PREFETCH": "0",
     })
     for key in ("VX_PF_MOE_ZEROSYNC", "VX_PF_FA2_DENSE", "VX_PF_FA2_SPARSE",
                 "VX_TP_P2P_SKIP_PRECHECK", "VX_PF_TIMES", "VX_TP_HOST_CPU_REDUCE",

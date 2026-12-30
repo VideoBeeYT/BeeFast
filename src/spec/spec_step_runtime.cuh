@@ -5545,6 +5545,18 @@ struct PipelineCaller {
         sc.l1_pw_auto = (groups.size() >= 2);
       }
     }
+    const auto tr_begin = std::chrono::steady_clock::now();
+    auto tr_prev = tr_begin;
+    const bool tr_on = [] { const char* e = std::getenv("VX_LOAD_TRACE"); return e && *e && std::atoi(e) != 0; }();
+    auto tr_mark = [&](const char* what) {
+      if (!tr_on) return;
+      const auto now = std::chrono::steady_clock::now();
+      const double d = std::chrono::duration<double>(now - tr_prev).count();
+      const double c = std::chrono::duration<double>(now - tr_begin).count();
+      std::fprintf(stderr, "[loadtrace] spec %-20s +%6.2f s  (cum %6.2f s)\n", what, d, c);
+      std::fflush(stderr);
+      tr_prev = now;
+    };
     for (int k = 0; k < n_stages; ++k) {
       auto& stage = pc.stages[static_cast<size_t>(k)];
       const size_t gi = group_of[static_cast<size_t>(k)];
@@ -5584,6 +5596,7 @@ struct PipelineCaller {
         static_cast<unsigned long long>(stage.spec_stage->ledger.total_device_bytes),
         static_cast<unsigned long long>(estimated.total_device_bytes), stage.spec_stage->ledger.has_drafter ? 1 : 0);
     }
+    tr_mark("prepare_stages");
     // Reuse the existing multi-card load spacing for the MTP preload -> stage0 transition.
     if (pc.stages.size() > 1 && pc.stages.back().spec_stage->ledger.has_drafter && pc.load_gap_s > 0) {
       std::printf("s2: %.0f s pause after terminal MTP preload before stage 0 load\n", pc.load_gap_s);
@@ -5624,9 +5637,42 @@ struct PipelineCaller {
             term_sc.dflash2_model_hint.dense_bytes + term_sc.dflash2_model_hint.routed_expert_bytes;
       }
       result->impl_->dflash2_alloc_tap();
-      result->impl_->dflash2_init_session(mf, cfg.max_context);
+      tr_mark("dflash2_tap");
+      // VX_PAR_D2_LOAD=1 (default): the standalone DFlash2 drafter engine lives on its own device and its
+      // ~10 s init (790 MB weights -> VRAM + draft-graph precapture) does not depend on the target pipeline;
+      // run it on a helper thread while MultiEngine loads the target ranks. VX_PAR_D2_LOAD=0 keeps it inline.
+      bool par_d2 = false;
+      {
+        const char* e_d2 = std::getenv("VX_PAR_D2_LOAD");
+        par_d2 = !(e_d2 && *e_d2 && std::atoi(e_d2) == 0);
+      }
+      std::exception_ptr d2_exc;
+      std::thread d2_thread;
+      if (par_d2) {
+        auto* impl_ptr = result->impl_.get();
+        const int d2_ctx = cfg.max_context;
+        d2_thread = std::thread([impl_ptr, &mf, d2_ctx, &d2_exc]() {
+          try { impl_ptr->dflash2_init_session(mf, d2_ctx); }
+          catch (...) { d2_exc = std::current_exception(); }
+        });
+      } else {
+        result->impl_->dflash2_init_session(mf, cfg.max_context);
+      }
+      tr_mark("dflash2_start");
+      try {
+        result->pipeline_ = std::make_unique<multi::MultiEngine>(mf, mb, pc);
+      } catch (...) {
+        if (d2_thread.joinable()) d2_thread.join();
+        throw;
+      }
+      if (d2_thread.joinable()) d2_thread.join();
+      if (d2_exc) std::rethrow_exception(d2_exc);
+      tr_mark("dflash2_init+multi_engine");
+    } else {
+      tr_mark("dflash2_skip");
+      result->pipeline_ = std::make_unique<multi::MultiEngine>(mf, mb, pc);
+      tr_mark("multi_engine");
     }
-    result->pipeline_ = std::make_unique<multi::MultiEngine>(mf, mb, pc);
     auto& state = *result->impl_;
     state.pipeline = result->pipeline_.get();
     if (state.dflash2_sess && state.E) {

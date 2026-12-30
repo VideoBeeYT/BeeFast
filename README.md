@@ -9,22 +9,22 @@
 <a href="https://github.com/VideoBeeYT/BeeFast/stargazers"><img src="https://img.shields.io/github/stars/VideoBeeYT/BeeFast?style=for-the-badge&logo=github&color=FFC83D&labelColor=121A23" alt="GitHub stars"></a>
 </div>
 
-> ? **Support this project:** click **Star** and **Watch** on [VideoBeeYT/BeeFast](https://github.com/VideoBeeYT/BeeFast) so it ranks higher on GitHub and gets recommended to more people. That's the least you can do to support my work!
+> ⭐ **Support this project:** click **Star** and **Watch** on [VideoBeeYT/BeeFast](https://github.com/VideoBeeYT/BeeFast) so it ranks higher on GitHub and gets recommended to more people. That's the least you can do to support my work!
 
-> ?? **Easiest way to install: let an AI agent do it.** Hand [AGENTS.md](AGENTS.md) to **Codex**, **Claude Code**, or **OpenCode (DeepSeek)** and tell it to follow the playbook to install, verify and benchmark BeeFast. It handles the host/GPU/CUDA checks, build, model fetch, PLE keeper, serve smoke test and troubleshooting ? much easier and less error-prone than doing every step manually. The manual 3-command path is below if you prefer.
+> 💡 **Easiest way to install: let an AI agent do it.** Hand [AGENTS.md](AGENTS.md) to **Codex**, **Claude Code**, or **OpenCode (DeepSeek)** and tell it to follow the playbook to install, verify and benchmark BeeFast. It handles the host/GPU/CUDA checks, build, model fetch, PLE keeper, serve smoke test and troubleshooting — much easier and less error-prone than doing every step manually. The manual 3-command path is below if you prefer.
 
 <div align="center">
 <img src="assets/beefast-results.png" alt="BeeFast results on 2x Tesla V100-16GB" width="92%">
 </div>
 
-**Current version: [v0.3.2](https://github.com/VideoBeeYT/BeeFast/releases/tag/v0.3.2)** ? [version history and progress](docs/VERSIONS.md) ? [Releases](https://github.com/VideoBeeYT/BeeFast/releases)
+**Current version: [v0.3.2](https://github.com/VideoBeeYT/BeeFast/releases/tag/v0.3.2)** · [version history and progress](docs/VERSIONS.md) · [Releases](https://github.com/VideoBeeYT/BeeFast/releases)
 
 **Status: under active development.** These are current numbers from one
 2x V100-PCIE-16GB test rig, not guarantees. The **6,000 tok/s prefill milestone
 is reached**; the next stretch targets (6,500 tok/s prefill, 500 tok/s decode,
 1M context) are **not yet reached**.
 
-## ?? Current headline results
+## 📊 Current headline results
 
 | Workload | BeeFast result | Target | Status |
 | --- | ---: | ---: | --- |
@@ -39,7 +39,7 @@ driver, cooling, ambient and model revisions. Full methodology, flags,
 command lines and earlier baseline history: [docs/RESULTS.md](docs/RESULTS.md).
 Engine overview diagram: [assets/architecture.png](assets/architecture.png).
 
-## ?? Concurrent agents (4 slots, 2x V100-16GB)
+## 🚀 Concurrent agents (4 slots, 2x V100-16GB)
 
 `vx serve` batches multiple requests with `--slots 4 --max-active 4 --rows 64`.
 These results use the **4-slot server config**: f16 KV, 4x64K ctx,
@@ -99,7 +99,7 @@ finished. Commands, exact flags, max context per agent (4 agents: **64K f16**,
 pool/max-concurrency, prefill lane, prefix reuse) are in
 [docs/CONCURRENCY.md](docs/CONCURRENCY.md).
 
-## ? Quick start (3 commands)
+## ⚡ Quick start (3 commands)
 
 **Recommended:** skip manual setup and give this repo + [AGENTS.md](AGENTS.md) to **Codex**, **Claude Code**, or **OpenCode DeepSeek** — ask it to install and verify BeeFast step by step. The manual path is below.
 

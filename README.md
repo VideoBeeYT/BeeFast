@@ -4,7 +4,7 @@
 
 **Support this project:** Please click **Star** and **Watch** on this repository so it ranks higher on GitHub and gets recommended to more people. That's the least you can do to support my work!
 
-**Using an AI coding agent?** Hand it [AGENTS.md](AGENTS.md) - a step-by-step installation, setup, configuration and troubleshooting playbook written for AI assistants (similar to UnderVolta's agent guide).
+**Easiest way to install: let an AI agent do it.** Hand [AGENTS.md](AGENTS.md) to **Codex**, **Claude Code**, or **OpenCode (DeepSeek)** and tell it to follow the playbook to install, verify and benchmark BeeFast. It handles the host/GPU/CUDA checks, build, model fetch, PLE keeper, serve smoke test and troubleshooting — much easier and less error-prone than doing every step manually. The manual 3-command path is below if you prefer.
 
 ![BeeFast results on 2x Tesla V100-16GB](assets/beefast-results.png)
 
@@ -31,6 +31,8 @@ command lines and earlier baseline history: [docs/RESULTS.md](docs/RESULTS.md).
 Engine overview diagram: [assets/architecture.png](assets/architecture.png).
 
 ## Quick start (3 commands)
+
+**Recommended:** skip manual setup and give this repo + [AGENTS.md](AGENTS.md) to **Codex**, **Claude Code**, or **OpenCode DeepSeek** — ask it to install and verify BeeFast step by step. The manual path is below.
 
 Requirements: Linux x86_64, NVIDIA driver + CUDA 12.9, CMake 3.25+, Ninja,
 GCC/G++ 13 + gold linker, Python 3, **2x Tesla V100-16GB** (V100S 32GB expected

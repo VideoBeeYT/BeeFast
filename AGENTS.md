@@ -3,7 +3,10 @@
 This file is for an AI coding agent helping a user install, configure,
 benchmark, serve and troubleshoot BeeFast on a Linux server with NVIDIA Tesla
 V100 or V100S GPUs. Work step by step, ask before large downloads or long GPU
-jobs, and do not skip the safety checks.
+jobs, and do not skip the safety checks. This playbook is the recommended
+install path for users running **Codex**, **Claude Code**, or **OpenCode
+(DeepSeek)** — follow it end-to-end so they don't have to run everything by
+hand; the manual commands are only a fallback.
 
 ## Agent behavior (applies while helping the user)
 

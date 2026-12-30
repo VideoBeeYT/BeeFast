@@ -8,7 +8,7 @@
 
 ![BeeFast results on 2x Tesla V100-16GB](assets/beefast-results.png)
 
-**Current version: [v0.3.0](https://github.com/VideoBeeYT/BeeFast/releases/tag/v0.3.0)** - see [version history and progress](docs/VERSIONS.md) and [Releases](https://github.com/VideoBeeYT/BeeFast/releases).
+**Current version: [v0.3.1](https://github.com/VideoBeeYT/BeeFast/releases/tag/v0.3.1)** - see [version history and progress](docs/VERSIONS.md) and [Releases](https://github.com/VideoBeeYT/BeeFast/releases).
 
 **Status: under active development.** These are current numbers from one
 2x V100-PCIE-16GB test rig, not guarantees. The **6,000 tok/s prefill milestone

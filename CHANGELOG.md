@@ -4,18 +4,22 @@ All notable changes to BeeFast are documented here. Versions use semantic
 versioning and every release has a matching git tag and GitHub Release; see
 [docs/VERSIONS.md](docs/VERSIONS.md) for the progress table.
 
-## Unreleased
+## 0.3.1 - 2026-12-30
 
 ### Fixed
 
-- `beefast serve` now passes `--stage-link host`, like `beefast bench decode`.
-- `--stage-link auto` checks the P2P preconditions before building TP-EP
-  stages, so a host fallback no longer leaves decode several times slower.
-- The Linux BAR1 precheck accepts the `0x` prefix used in sysfs `resource`.
+- **Slow `beefast serve` decode with TP-EP (PR #1 by nlitend1):**
+  - `beefast serve` now passes `--stage-link host`, like `beefast bench decode`.
+  - `--stage-link auto` checks the P2P preconditions before building TP-EP
+    stages, so a host fallback no longer leaves decode several times slower.
+  - The Linux BAR1 precheck accepts the `0x` prefix used in sysfs `resource`.
+  - Reporter measurement: `served code_c1` went from 65.6 tok/s (0.3.0) to
+    ~510 tok/s with the fixes; `tests/check_repo.sh` (158) and
+    `tests/test_cli.sh` (143) pass.
 
 ### Added
 
-- Concurrent-agent serving notes, measured 1-4 agent scaling and per-agent
+- Concurrent-agent serving guide and measured 1-4 agent scaling plus per-agent
   context limits in `docs/CONCURRENCY.md` (4-slot, 4x64K f16, `--stage-link host`).
 
 ## 0.3.0 - 2026-12-29

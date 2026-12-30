@@ -30,20 +30,65 @@ driver, cooling, ambient and model revisions. Full methodology, flags,
 command lines and earlier baseline history: [docs/RESULTS.md](docs/RESULTS.md).
 Engine overview diagram: [assets/architecture.png](assets/architecture.png).
 
-## Concurrent agents (measured, 4 slots)
+## Concurrent agents (4 slots, 2x V100-16GB)
 
-`vx serve` supports continuous multi-slot batching with `--slots 4 --max-active 4 --rows 64`. On the reference 2x V100-16GB rig (f16 KV, 4x64K ctx, `VX_KV_POOL_PAGES=4096`, stock KO DFlash2-B16, greedy, `--no-reuse`, HTTP streaming, 128 output tokens):
+`vx serve` batches multiple requests with `--slots 4 --max-active 4 --rows 64`.
+These results use the **4-slot server config**: f16 KV, 4x64K ctx,
+`VX_KV_POOL_PAGES=4096`, stock KO DFlash2-B16, greedy T=0, thinking off, cold
+`--no-reuse`, HTTP streaming `/v1/chat/completions`, **128 output tokens**.
+Peak VRAM ~12.6 GiB GPU0 / ~14.0 GiB GPU1.
 
-| Agents | Best code prompt: combined decode tok/s | per-agent tok/s | Worst agent/prose: combined decode tok/s | per-agent tok/s |
+> **Why is 1 agent here ~228 tok/s instead of 403.8?** The 403.8 tok/s headline
+> is `beefast bench decode` (1 slot, 4K ctx, rows 16, 256 tokens, in-process).
+> The table below is the heavier 4-slot HTTP server config (4x64K KV pool,
+> rows 64, 128 tokens, no reuse), so don't compare a lone stream 1:1 with the
+> single-slot bench headline.
+
+**How to read:** *combined decode* = total output tokens of all agents divided by
+their overlapping decode window (excludes prefill); *combined E2E* includes
+prefill/TTFT; *per-agent* = average speed of each stream.
+
+### Best case: code prompt (78 input tokens)
+
+| Agents | Combined decode | Per-agent decode | Combined E2E | Mean TTFT |
 |---:|---:|---:|---:|---:|
-| 1 | 228.1 | 228.1 | 120.8 | 120.8 |
-| 2 | 415.4 | 194.4 | 209.4 | 99.5 |
-| 3 | 412.4 | 124.7 | 257.5 | 82.0 |
-| 4 | **487.3** | 105.4 | **292.1** | 67.4 |
+| 1 | 228.1 tok/s | 228.1 tok/s | 171.1 tok/s | 277 ms |
+| 2 | 415.4 tok/s | 194.4 tok/s | 303.0 tok/s | 175 ms |
+| 3 | 412.4 tok/s | 124.7 tok/s | 300.0 tok/s | 237 ms |
+| 4 | **487.3 tok/s** | 105.4 tok/s | **333.5 tok/s** | 307 ms |
 
-Combined = sum of output tokens across all active streams over their overlapping decode window. At 4 agents best-case combined decode is ~487 tok/s (E2E 333.5 tok/s; mean TTFT 307 ms) vs 292 tok/s worst-case (E2E 221.4; TTFT 359 ms). Agent/prose draft acceptance is the main limiter (~2.6-3 tokens/window vs ~8-10 on code). Peak VRAM ~12.6 GiB GPU0 / ~14.0 GiB GPU1. q4 KV is experimental-only and was not tested.
+### Worst case: agent/prose prompt (91 input tokens)
 
-Context/prefill sweep (partial f16, N=4): measured `vx serve` prefill is only ~0.7-1.1k tok/s on long synthetic prompts (the 6,055 tok/s headline is the dedicated `vx-prefill` benchmark, not normal HTTP prefilling), so long-prompt TTFT is dominated by serial prefill (16 s mean at 4K prompt, 42 s at 16K, 83 s at 32K for 4 agents). Full tables, commands, per-agent context limits (4 agents: 64K f16, 128K i8; q4 experimental only) and next steps from 1CatRT (shared KV pool/max-concurrency, prefill lane, prefix reuse) are in [docs/CONCURRENCY.md](docs/CONCURRENCY.md).
+| Agents | Combined decode | Per-agent decode | Combined E2E | Mean TTFT |
+|---:|---:|---:|---:|---:|
+| 1 | 120.8 tok/s | 120.8 tok/s | 99.5 tok/s | 322 ms |
+| 2 | 209.4 tok/s | 99.5 tok/s | 169.8 tok/s | 216 ms |
+| 3 | 257.5 tok/s | 82.0 tok/s | 200.3 tok/s | 288 ms |
+| 4 | **292.1 tok/s** | 67.4 tok/s | **221.4 tok/s** | 359 ms |
+
+Agent/prose draft acceptance is the main limiter (~2.6-3 tokens/window vs ~8-10
+on code). q4 KV is experimental-only and was not tested.
+
+### Prefill / context sweep (f16, partial)
+
+Long synthetic prompts (best = code source, worst = docs prose), 4 agents max,
+128 output tokens. `vx serve` prefill is measured with the same HTTP config;
+the 6,055 tok/s headline comes from the dedicated `vx-prefill` benchmark, not
+normal `vx serve`.
+
+| Filler / prompt tokens | 1-agent prefill | 4-agent combined prefill | 4-agent combined decode | 4-agent TTFT (mean / max) |
+|---|---:|---:|---:|---:|
+| Best code / 4,192 | 727.5 tok/s | 577.6 tok/s | 389.4 tok/s | 16.4 s / 29.0 s |
+| Best code / 17,276 | 764.0 tok/s | 976.9 tok/s | 360.0 tok/s | 42.4 s / 70.7 s |
+| Best code / 35,821 | 1,042.6 tok/s | 1,058.4 tok/s | 368.3 tok/s | 82.9 s / 135.4 s |
+| Worst prose / 3,951 | 1,057.9 tok/s | 681.5 tok/s | 486.9 tok/s | 13.4 s / 23.2 s |
+| Worst prose / 17,901 | 1,020.7 tok/s | 994.8 tok/s | 394.9 tok/s | 43.3 s / 72.0 s |
+
+This sweep was interrupted before the 64K points and the i8 4x128K mode
+finished. Commands, exact flags, max context per agent (4 agents: **64K f16**,
+**128K i8**, q4 experimental only), and 1CatRT-derived next steps (shared KV
+pool/max-concurrency, prefill lane, prefix reuse) are in
+[docs/CONCURRENCY.md](docs/CONCURRENCY.md).
 
 ## Quick start (3 commands)
 

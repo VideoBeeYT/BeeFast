@@ -1,21 +1,36 @@
-# BeeFast
+<div align="center">
 
-**Our custom high-speed Qwen4-35B-A3B inference engine for Tesla V100 / V100S (sm_70): an experimental VoltaXceed v1.1.0 fork built to make local Qwen4 fast and easy to run.**
+# ?? BeeFast
 
-**Support this project:** Please click **Star** and **Watch** on this repository so it ranks higher on GitHub and gets recommended to more people. That's the least you can do to support my work!
+**Qwen4-35B-A3B inference engine for Tesla V100 / V100S (`sm_70`).**
 
-**Easiest way to install: let an AI agent do it.** Hand [AGENTS.md](AGENTS.md) to **Codex**, **Claude Code**, or **OpenCode (DeepSeek)** and tell it to follow the playbook to install, verify and benchmark BeeFast. It handles the host/GPU/CUDA checks, build, model fetch, PLE keeper, serve smoke test and troubleshooting — much easier and less error-prone than doing every step manually. The manual 3-command path is below if you prefer.
+[![Version](https://img.shields.io/badge/Version-0.3.2-brightgreen?style=flat-square)](https://github.com/VideoBeeYT/BeeFast/releases/tag/v0.3.2)
+[![Arch](https://img.shields.io/badge/Arch-Volta%20(sm__70)-blueviolet?style=flat-square)](#supported-gpus-and-safety)
+[![Scope](https://img.shields.io/badge/Scope-Qwen4--35B--A3B-informational?style=flat-square)](#-current-headline-results)
+[![Upstream](https://img.shields.io/badge/Upstream-VoltaXceed%20v1.1.0-blue?style=flat-square)](#license-and-credits)
+[![License](https://img.shields.io/badge/License-MIT-yellow?style=flat-square)](LICENSE)
+[![Stars](https://img.shields.io/github/stars/VideoBeeYT/BeeFast?style=flat-square&logo=github)](https://github.com/VideoBeeYT/BeeFast/stargazers)
 
-![BeeFast results on 2x Tesla V100-16GB](assets/beefast-results.png)
+</div>
 
-**Current version: [v0.3.2](https://github.com/VideoBeeYT/BeeFast/releases/tag/v0.3.2)** - see [version history and progress](docs/VERSIONS.md) and [Releases](https://github.com/VideoBeeYT/BeeFast/releases).
+> ?? **BeeFast v0.3.2 is live:** a custom high-speed Qwen4-35B-A3B engine for **Tesla V100 / V100S (`sm_70`)** ? **6,055 tok/s prefill**, **403.8 tok/s median decode**, **256K context**, and **487 tok/s combined decode with 4 concurrent agents** on 2x V100-16GB. Experimental VoltaXceed v1.1.0 fork. Star & Watch [BeeFast](https://github.com/VideoBeeYT/BeeFast) ? [Releases](https://github.com/VideoBeeYT/BeeFast/releases) ? [Results](docs/RESULTS.md) ? [Concurrency](docs/CONCURRENCY.md) ? [Versions](docs/VERSIONS.md)
+
+> ? **Support this project:** click **Star** and **Watch** on [VideoBeeYT/BeeFast](https://github.com/VideoBeeYT/BeeFast) so it ranks higher on GitHub and gets recommended to more people. That's the least you can do to support my work!
+
+> ?? **Easiest way to install: let an AI agent do it.** Hand [AGENTS.md](AGENTS.md) to **Codex**, **Claude Code**, or **OpenCode (DeepSeek)** and tell it to follow the playbook to install, verify and benchmark BeeFast. It handles the host/GPU/CUDA checks, build, model fetch, PLE keeper, serve smoke test and troubleshooting ? much easier and less error-prone than doing every step manually. The manual 3-command path is below if you prefer.
+
+<div align="center">
+<img src="assets/beefast-results.png" alt="BeeFast results on 2x Tesla V100-16GB" width="92%">
+</div>
+
+**Current version: [v0.3.2](https://github.com/VideoBeeYT/BeeFast/releases/tag/v0.3.2)** ? [version history and progress](docs/VERSIONS.md) ? [Releases](https://github.com/VideoBeeYT/BeeFast/releases)
 
 **Status: under active development.** These are current numbers from one
 2x V100-PCIE-16GB test rig, not guarantees. The **6,000 tok/s prefill milestone
 is reached**; the next stretch targets (6,500 tok/s prefill, 500 tok/s decode,
 1M context) are **not yet reached**.
 
-## Current headline results
+## ?? Current headline results
 
 | Workload | BeeFast result | Target | Status |
 | --- | ---: | ---: | --- |
@@ -30,7 +45,7 @@ driver, cooling, ambient and model revisions. Full methodology, flags,
 command lines and earlier baseline history: [docs/RESULTS.md](docs/RESULTS.md).
 Engine overview diagram: [assets/architecture.png](assets/architecture.png).
 
-## Concurrent agents (4 slots, 2x V100-16GB)
+## ?? Concurrent agents (4 slots, 2x V100-16GB)
 
 `vx serve` batches multiple requests with `--slots 4 --max-active 4 --rows 64`.
 These results use the **4-slot server config**: f16 KV, 4x64K ctx,
@@ -90,7 +105,7 @@ finished. Commands, exact flags, max context per agent (4 agents: **64K f16**,
 pool/max-concurrency, prefill lane, prefix reuse) are in
 [docs/CONCURRENCY.md](docs/CONCURRENCY.md).
 
-## Quick start (3 commands)
+## ? Quick start (3 commands)
 
 **Recommended:** skip manual setup and give this repo + [AGENTS.md](AGENTS.md) to **Codex**, **Claude Code**, or **OpenCode DeepSeek** — ask it to install and verify BeeFast step by step. The manual path is below.
 

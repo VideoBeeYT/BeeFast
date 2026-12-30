@@ -4,6 +4,32 @@ All notable changes to BeeFast are documented here. Versions use semantic
 versioning and every release has a matching git tag and GitHub Release; see
 [docs/VERSIONS.md](docs/VERSIONS.md) for the progress table.
 
+## 0.3.2 - 2026-12-30
+
+### Highlights
+
+- **Multi-agent concurrency benchmarked and documented (4 slots, 2x V100-16GB):**
+  - Best-case code prompt, f16 KV, 4x64K ctx, stock KO DFlash2-B16: combined decode
+    **487.3 tok/s** at 4 agents (per-agent 105.4 tok/s, combined E2E 333.5 tok/s,
+    mean TTFT 307 ms). Worst-case agent/prose prompt: **292.1 tok/s** combined
+    (per-agent 67.4 tok/s, E2E 221.4 tok/s, TTFT 359 ms).
+  - 1 -> 4 agents combined decode on code prompt: 228.1 -> 415.4 -> 412.4 -> 487.3 tok/s.
+  - Context/prefill sweep started (f16 4K-32K prompt points); HTTP-serve prefill
+    measured at ~0.7-1.1k tok/s (the 6,055 tok/s headline is the dedicated
+    `vx-prefill` benchmark). 64K prompt point and i8 4x128K sweep were not completed
+    in this pass; q4 KV remains experimental and untested.
+  - Per-agent context limits documented: 4 agents = 64K f16 / 128K i8; set
+    `VX_KV_POOL_PAGES = slots * ceil(ctx/64)` or the KV pool auto-trims.
+- README + `docs/CONCURRENCY.md` updated with tables, exact server flags, pitfalls
+  (`--stage-link host`, `--rows 64`, `--opt-in pf_hi`, `VX_KV_POOL_PAGES`) and
+  1CatRT lessons (shared KV pool/max-concurrency, prefill lane, prefix reuse).
+
+### Notes
+
+- This is a benchmark/results release on top of v0.3.1 (which contained PR #1).
+- No engine binary behavior changed in this release; concurrency numbers are from
+  one reference rig and vary with prompt mix and draft acceptance.
+
 ## 0.3.1 - 2026-12-30
 
 ### Fixed

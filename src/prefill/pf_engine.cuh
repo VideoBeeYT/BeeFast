@@ -1753,6 +1753,8 @@ struct Prefiller::Impl {
     int halved_passes = 0;                  // passes whose rows were split into two blocks
     int half_in = -1;                      // last layer fed by the other card for the second half
     int experts_at = -1;                   // last layer whose experts ran for both halves
+    int ahead_layer = -1;                 // expert layer pulled forward, -1 idle
+    bool ahead_down = false;              // down block included
     int pre_passes = 0;                    //   passes whose rows came from the helper
     double tier_read_s = 0;
     uint64_t tier_batches = 0, tier_read_bytes = 0;
@@ -2757,6 +2759,10 @@ struct Prefiller::Impl {
     const bool can_fuse_next = env_fuse_rs_norm && half_ok && l + 1 < R.NL && (l + 1) != I.ple_layer &&
                                !R.ride && ((D.H & 3) == 0) && D.H <= 4096 && D.HC <= 8 &&
                                I.L[l + 1].hc_attn.norm != nullptr && can_hc_f16_io(I.L[l + 1].hc_attn, nxt_nloc);
+    if (half == 1 && l + 2 < R.NL) {
+      R.ahead_layer = l + 1;
+      R.ahead_down = false;
+    }
     R.sp_norm_ready = can_fuse_next &&
         pf_tpep_try_moe_combine_rs_inject_hc_norm(tpep_view, mslot, mseq, n, yfx, sg, ds, sh_sharded,
                                                   inj, hy, eff_hilo(), cs, pf_repro_or_exact(),
@@ -2766,6 +2772,24 @@ struct Prefiller::Impl {
                                     inj, hy, eff_hilo(), cs, pf_repro_or_exact());
     }
     R.sp_dirty[k] = 1;
+  }
+  // The hook runs after half 1 pushes its rows, prior to passing the turn.
+  // It asks for early loading of that layer's expert weights.
+  void experts_ahead() {
+    const int wanted = run_->ahead_layer;
+    run_->ahead_layer = -1;
+    if (wanted < 0 || wanted >= run_->NL) return;
+    if (n_ep_local < 1) return;
+    LayerW& w = I.L[wanted];
+    if (w.exp_tp) return;
+    const size_t first = static_cast<size_t>(wanted) * D.n_expert + I.tp_ep_lo;
+    const size_t own = static_cast<size_t>(n_ep_local);
+    const size_t have = stream_vram_host.size();
+    if (first >= have || own > have - first) return;
+    const bool want_down = run_->ahead_down;
+    pf_tpep_experts_ahead(I.cfg.device, w.t_gu, w.t_down, d_stream_vram + first,
+        stream_vram_host.data() + first, w.slab_gu, w.slab_gu / D.ff, w.down_row,
+        n_ep_local, D.H, D.ff, w.vtq_qp, w.vtq_qp, want_down, cs);
   }
   // Two halves of the pass take turns: while one travels over the bus the card
   // works on the other one; the experts serve the rows of both.
@@ -2793,7 +2817,13 @@ struct Prefiller::Impl {
       yfx = yf0 + r0 * static_cast<size_t>(D.H);
     };
     void (*meet)(void*) = +[](void* p) { static_cast<PfTpEp*>(p)->host_barrier(); };
-    PfTpEpHalves hk{PfTurns::turn_fn, (void*)&turns, meet, tpep};
+    R.ahead_layer = -1;
+    void (*const turn)(void*) = +[](void* p) {
+      Impl* self = static_cast<Impl*>(p);
+      self->experts_ahead();
+      self->turns.turn();
+    };
+    PfTpEpHalves hk{turn, (void*)this, meet, tpep};
     pf_tpep_halves_set(I.cfg.device, &hk);
     turns.run(
       [&](int h) {
@@ -3339,6 +3369,10 @@ struct Prefiller::Impl {
           pf_route_tau_drop_kernel<<<(n_loc + 127) / 128, 128, 0, cs>>>(chosen_loc, wts_loc, n_loc, k_keep, pf_route_tau);
         }
         VX_CK(cudaGetLastError());
+        if (half == 1) {
+          R.ahead_layer = l;
+          R.ahead_down = true;
+        }
         pf_tpep_ag_ffn(tpep_view, ag2_slot, ag2_seq, n_f, k_keep, mixed, chosen, wts, sg, eff_hilo(), cs);
         if (half >= 0) {
           if (k_keep != D.n_used) fail("full expert rows required for split passes");

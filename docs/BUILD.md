@@ -249,6 +249,18 @@ rows differs or when the mean KL is above `0.001`. On two cards
 `VX_PF_LOGITS_LAST=1` keeps only the last row of a prompt, so both files
 of a comparison need the same setting.
 
+A pass that is read in halves can unpack the expert weights of the
+coming layer ahead of time. It runs on a second CUDA stream, while
+the card computes on. The step needs no memory of its own. It uses
+the two buffers of the products while they are idle. It is used only
+when the separate buffer for the down weights exists, which the engine
+makes when about 3 GiB of card memory beyond its size are free.
+Before the weights are used, the addresses of the experts are compared.
+If anything differs, they are unpacked at the usual moment. The value 0
+for `VX_PF_HALVES_AHEAD` switches this step off and leaves the halves
+on. With `VX_PF_HALVES` at 0 it is off too. No export is needed for
+normal runs.
+
 ## Serving
 
 The supported easy path is the installed CLI:

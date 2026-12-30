@@ -263,6 +263,14 @@ void pf_tpep_halves_set(int dev, const PfTpEpHalves* hooks);
 // sat in that same wire buffer; returns at once when the halved path is off.
 void pf_tpep_halves_wire_free(int dev, uint64_t seq, cudaStream_t s);
 
+// Unpacks the next layer's expert weights for the products on the secondary stream; the main stream
+// comes first among the streams. Missing buffers or addresses make it return with no work. The unpacked
+// data are reused only after matching addresses and sizes; VX_PF_HALVES_AHEAD=0 turns this off.
+void pf_tpep_experts_ahead(int dev, uint32_t t_gu, uint32_t t_down, const uint64_t* eptr_dev,
+                           const uint64_t* eptr_host, int64_t slab_gu, int64_t gu_row, int64_t down_row,
+                           int n_local, int H, int ff, bool fitq_sp_gu, bool fitq_sp_dn, bool with_down,
+                           cudaStream_t s);
+
 // Narrow variant of pf_tpep_allgather_hyper: each card pulls the 16 rows just above its span plus the
 // final 16 rows of the block, synchronising on seq0 and seq0 + 1.
 void pf_tpep_hyper_strips(const PfTpEpView& view, uint64_t seq0, int r0, int n, float* hyper_base,

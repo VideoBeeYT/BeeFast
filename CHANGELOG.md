@@ -33,6 +33,19 @@ versioning and every release has a matching git tag and GitHub Release; see
   - `VX_PF_HALVES=0` switches both off; `VX_PF_HALVES_MIN_ROWS` sets
     another smallest number of rows, never below 512. On systems other
     than Linux every pass is read in one piece.
+- **Faster prefill because expert weights are unpacked ahead, by Sibalabs:**
+  - In a pass read in halves, the card unpacks the weights of the
+    experts of the coming layer on a second CUDA stream while it
+    computes on, so the products find them ready.
+  - It needs no memory of its own; it happens only when the separate
+    buffer for the down weights exists, else the weights are unpacked
+    at the usual moment.
+  - For a 4,096-token prompt, median of warm runs 2 to 4, two series:
+    8,212.8 and 8,228.7 tok/s, with the halves alone 7,710.9 and 7,703.6 tok/s.
+    Rig: 2x Tesla V100-PCIE-16GB, 250 W cap on each card. The next
+    token is unchanged.
+  - The value 0 of `VX_PF_HALVES_AHEAD` switches only this step off;
+    the halves stay on.
 
 ### Added
 

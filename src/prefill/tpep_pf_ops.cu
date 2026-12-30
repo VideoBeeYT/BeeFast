@@ -6979,6 +6979,162 @@ bool pf_ampere_fitq_cublas_moe_available(int dev, int cc_major, uint32_t t_gu, u
   return ws_ok;
 }
 
+struct PfFitqAheadDesc {
+  uint32_t t_gu = 0;
+  uint32_t t_down = 0;
+  int64_t slab_gu = 0;
+  int64_t gu_row = 0;
+  int64_t down_row = 0;
+  int n_local = 0;
+  int H = 0;
+  int ff = 0;
+  bool fitq_sp_gu = false;
+  bool fitq_sp_dn = false;
+  uint64_t eptr[512] = {};
+  __half* w_f16 = nullptr;
+  size_t w_cap = 0;
+  __half* w_dn_f16 = nullptr;
+  size_t w_dn_cap = 0;
+  bool operator==(const PfFitqAheadDesc& o) const = default;
+};
+
+struct PfFitqMoeAheadState {
+  cudaEvent_t ev_gu = nullptr;
+  bool gu_started = false;
+  bool dn_started = false;
+  PfFitqAheadDesc desc{};
+};
+
+static PfFitqMoeAheadState g_pf_moe_ahead[64];
+
+static PfFitqAheadDesc pf_ahead_desc_make(uint32_t t_gu, uint32_t t_down, int64_t slab_gu,
+                                          int64_t gu_row, int64_t down_row, int n_local, int H, int ff,
+                                          bool fitq_sp_gu, bool fitq_sp_dn, const uint64_t* eptr_host,
+                                          const PfFitqCublasMoeDev& w) {
+  PfFitqAheadDesc d{};
+  d.t_gu = t_gu;
+  d.t_down = t_down;
+  d.slab_gu = slab_gu;
+  d.gu_row = gu_row;
+  d.down_row = down_row;
+  d.n_local = n_local;
+  d.H = H;
+  d.ff = ff;
+  d.fitq_sp_gu = fitq_sp_gu;
+  d.fitq_sp_dn = fitq_sp_dn;
+  const int copy = n_local < 512 ? n_local : 512;
+  for (int i = 0; i < copy; ++i) d.eptr[i] = eptr_host[i];
+  d.w_f16 = w.w_f16;
+  d.w_cap = w.w_cap;
+  d.w_dn_f16 = w.w_dn_f16;
+  d.w_dn_cap = w.w_dn_cap;
+  return d;
+}
+
+struct PfAheadHit {
+  bool gu = false;
+  bool dn = false;
+};
+
+void pf_tpep_experts_ahead(int dev, uint32_t t_gu, uint32_t t_down, const uint64_t* eptr_dev,
+                           const uint64_t* eptr_host, int64_t slab_gu, int64_t gu_row, int64_t down_row,
+                           int n_local, int H, int ff, bool fitq_sp_gu, bool fitq_sp_dn, bool with_down,
+                           cudaStream_t s) {
+  static const bool enabled = [] {
+    const char* v = std::getenv("VX_PF_HALVES_AHEAD");
+    if (v == nullptr || v[0] == '\0') return true;
+    return std::strtoll(v, nullptr, 10) != 0;
+  }();
+  if (!enabled) return;
+  if (dev < 0 || dev > 63) return;
+  if (eptr_dev == nullptr || eptr_host == nullptr) return;
+  if (n_local < 1 || n_local > 512) return;
+  if (H < 1 || ff < 1) return;
+  if (slab_gu != ff * gu_row) return;
+
+  PfFitqCublasMoeDev& w = g_fitq_moe_dev[dev];
+  std::lock_guard<std::mutex> lock(w.mu);
+
+  if (w.aux_stream == nullptr || w.ev_eptr_ready == nullptr || w.ev_dn_ready == nullptr ||
+      w.w_f16 == nullptr || w.w_dn_f16 == nullptr) return;
+  const size_t nl = n_local;
+  if (w.w_cap < 2 * nl * H * ff || w.w_dn_cap < nl * H * ff) return;
+
+  for (int i = 0; i < n_local; ++i) if (eptr_host[i] == 0) return;
+
+  PfFitqMoeAheadState& st = g_pf_moe_ahead[dev];
+  const PfFitqAheadDesc want =
+      pf_ahead_desc_make(t_gu, t_down, slab_gu, gu_row, down_row, n_local, H, ff, fitq_sp_gu, fitq_sp_dn,
+                         eptr_host, w);
+  const bool repeat = (st.gu_started || st.dn_started) && st.desc == want;
+  if (!repeat) {
+    st.desc = want;
+    st.gu_started = false;
+    st.dn_started = false;
+  }
+
+  const bool need_gu = !st.gu_started;
+  const bool need_dn = with_down && !st.dn_started;
+  if (!need_gu && !need_dn) return;
+
+  if (need_gu && st.ev_gu == nullptr) {
+    const cudaError_t err = cudaEventCreateWithFlags(&st.ev_gu, cudaEventDisableTiming);
+    if (err != cudaSuccess) {
+      cudaGetLastError();
+      return;
+    }
+  }
+
+  // The previous layer may still be reading the buffers, so the aux queue starts only after this point.
+  VX_CK(cudaEventRecord(w.ev_eptr_ready, s));
+  VX_CK(cudaStreamWaitEvent(w.aux_stream, w.ev_eptr_ready, 0));
+
+  if (need_gu) {
+    {
+      ProfScope ps(13, "ahead_gu", w.aux_stream);
+      launch_deq_fitq_experts_rot_f16(t_gu, eptr_dev, 0, gu_row, n_local, 2 * ff, H, w.w_f16,
+                                      w.aux_stream, fitq_sp_gu, fitq_sp_gu ? slab_gu : 0, ff);
+      VX_CK(cudaEventRecord(st.ev_gu, w.aux_stream));
+      st.gu_started = true;
+    }
+    VX_CK(cudaGetLastError());
+  }
+
+  if (need_dn) {
+    {
+      ProfScope ps(14, "ahead_dn", w.aux_stream);
+      launch_deq_fitq_experts_rot_f16(t_down, eptr_dev, 2 * slab_gu, down_row, n_local, H, ff,
+                                      w.w_dn_f16, w.aux_stream, fitq_sp_dn, 0, H);
+      VX_CK(cudaEventRecord(w.ev_dn_ready, w.aux_stream));
+      st.dn_started = true;
+    }
+    VX_CK(cudaGetLastError());
+  }
+}
+
+static PfAheadHit pf_tpep_experts_ahead_take(int dev, uint32_t t_gu, uint32_t t_down,
+                                             const uint64_t* addr, int64_t slab_gu, int64_t gu_row,
+                                             int64_t down_row, int n_local, int H, int ff, bool fitq_sp_gu,
+                                             bool fitq_sp_dn, cudaStream_t s) {
+  PfFitqMoeAheadState& st = g_pf_moe_ahead[dev];
+  PfAheadHit hit{};
+  if (!st.gu_started && !st.dn_started) return hit;
+
+  const PfFitqAheadDesc want =
+      pf_ahead_desc_make(t_gu, t_down, slab_gu, gu_row, down_row, n_local, H, ff, fitq_sp_gu, fitq_sp_dn,
+                         addr, g_fitq_moe_dev[dev]);
+  const bool same = st.desc == want;
+
+  // The caller rewrites the gate/up buffer, so it must not run ahead of the unpacking, hit or not.
+  if (st.gu_started) VX_CK(cudaStreamWaitEvent(s, st.ev_gu, 0));
+
+  hit.gu = same && st.gu_started;
+  hit.dn = same && st.dn_started;
+  st.gu_started = false;
+  st.dn_started = false;
+  return hit;
+}
+
 bool pf_ampere_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
                                    const float* raw_x, int64_t raw_ldx,
                                    const int32_t* fill_cnt, const int32_t* off, const int32_t* order,
@@ -7101,6 +7257,10 @@ bool pf_ampere_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
       raw_x, raw_ldx, order, n_tiles, npos, cells, H, k_keep, S.x_f16, S.inv_pos,
       quant::vtq::is_vtq(static_cast<int>(t_gu)));
   VX_CK(cudaStreamSynchronize(s));
+  // Reuse the gate/up area when it is already filled.
+  const PfAheadHit early =
+      pf_tpep_experts_ahead_take(dev, t_gu, t_down, S.h_eptr, slab_gu, gu_row,
+                                 down_row, n_local, H, ff, fitq_sp_gu, fitq_sp_dn, s);
 
   const int eff_pad = (pad_align >= 32) ? 32 : ((pad_align >= 16) ? 16 : 8);
   const size_t xy_cap_rows = static_cast<size_t>(S.x_cap) / static_cast<size_t>(H);
@@ -7174,7 +7334,7 @@ bool pf_ampere_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
     grp_sz[i] = 1;
     alpha_arr[i] = 1.0f;
     beta_arr[i] = 0.0f;
-    S.h_A[i] = S.w_f16 + static_cast<size_t>(i) * static_cast<size_t>(2 * ff) * static_cast<size_t>(H);
+    S.h_A[i] = S.w_f16 + static_cast<size_t>(early.gu ? e : i) * static_cast<size_t>(2 * ff) * static_cast<size_t>(H);
     S.h_B[i] = S.x_f16 + static_cast<size_t>(S.h_off[e]) * static_cast<size_t>(H);
     S.h_C[i] = gu_f16 + static_cast<size_t>(S.h_off[e]) * static_cast<size_t>(2 * ff);
     S.h_B_dn[i] = S.h_f16 + static_cast<size_t>(S.h_off[e]) * static_cast<size_t>(ff);
@@ -7273,10 +7433,13 @@ bool pf_ampere_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
   VX_CK(cudaMemcpyAsync(S.d_A, S.h_A, static_cast<size_t>(n_act) * sizeof(void*), cudaMemcpyHostToDevice, s));
   VX_CK(cudaMemcpyAsync(S.d_B, S.h_B, static_cast<size_t>(n_act) * sizeof(void*), cudaMemcpyHostToDevice, s));
   VX_CK(cudaMemcpyAsync(S.d_C, S.h_C, static_cast<size_t>(n_act) * sizeof(void*), cudaMemcpyHostToDevice, s));
-  launch_deq_fitq_experts_rot_f16(t_gu, S.d_eptr_act, 0, gu_row, n_act, 2 * ff, H, S.w_f16, s,
-                                  fitq_sp_gu, fitq_sp_gu ? slab_gu : 0, ff);
+  if (!early.gu) {
+    launch_deq_fitq_experts_rot_f16(t_gu, S.d_eptr_act, 0, gu_row, n_act, 2 * ff, H, S.w_f16, s,
+                                    fitq_sp_gu, fitq_sp_gu ? slab_gu : 0, ff);
+  }
 
-  if (overlap_dn) {
+  const bool dn_early = overlap_dn && early.dn;
+  if (overlap_dn && !dn_early) {
     // Launch deq(Down) on aux_stream right after deq(GU) completes so it runs strictly in parallel with GU GEMM.
     VX_CK(cudaEventRecord(S.ev_eptr_ready, s));
     VX_CK(cudaStreamWaitEvent(S.aux_stream, S.ev_eptr_ready, 0));
@@ -7305,7 +7468,8 @@ bool pf_ampere_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
 
   // Step 5: Dequant down -> FP16 (already overlapped on aux_stream if overlap_dn) + GEMM -> y_f16
   for (int i = 0; i < n_act; ++i)
-    S.h_A_dn[i] = w_dn_dst + static_cast<size_t>(i) * static_cast<size_t>(H) * static_cast<size_t>(ff);
+    S.h_A_dn[i] = w_dn_dst +
+        static_cast<size_t>(dn_early ? act_list[i].e : i) * static_cast<size_t>(H) * static_cast<size_t>(ff);
   VX_CK(cudaMemcpyAsync(S.d_A_dn, S.h_A_dn, static_cast<size_t>(n_act) * sizeof(void*), cudaMemcpyHostToDevice, s));
   VX_CK(cudaMemcpyAsync(S.d_B_dn, S.h_B_dn, static_cast<size_t>(n_act) * sizeof(void*), cudaMemcpyHostToDevice, s));
   VX_CK(cudaMemcpyAsync(S.d_C_dn, S.h_C_dn, static_cast<size_t>(n_act) * sizeof(void*), cudaMemcpyHostToDevice, s));

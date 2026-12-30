@@ -2494,7 +2494,9 @@ class GpuBackend final : public Backend {
         const std::string mm_path =
             skip_ext_mmproj ? std::string() : vision::discover_mmproj_path(model_path_str, explicit_mmproj, mb.hp.n_embd, mmproj_is_auto);
         if (!mm_path.empty()) {
-          vision_enc_ = vision::VisionEncoder::load_file(mm_path, mb.hp.n_embd);
+          // Lazy external mmproj: parse config now, mmap/load weights only on first image.
+          const auto mmf = gguf::ModelFiles::open(platform::utf8_path(mm_path));
+          vision_enc_ = vision::VisionEncoder::load_lazy(mmf, mm_path, mb.hp.n_embd);
         } else if (vision::has_vision_tensors(mf)) {
           vision_enc_ = vision::VisionEncoder::load(mf, model_path_str, mb.hp.n_embd);
         }

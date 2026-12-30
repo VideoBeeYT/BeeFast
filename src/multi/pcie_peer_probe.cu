@@ -32,9 +32,12 @@ void ck(cudaError_t e, const char* what) {
 
 #if defined(__linux__)
 bool parse_hex(const std::string& s, unsigned long long& v) {
-  if (s.empty()) return false;
+  // sysfs `resource` fields are "0x"-prefixed; the 'x' must not be read as a digit.
+  size_t i = (s.size() > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) ? 2 : 0;
+  if (i >= s.size()) return false;
   v = 0;
-  for (char c : s) {
+  for (; i < s.size(); ++i) {
+    const char c = s[i];
     const int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
     if (d < 0) return false;
     v = (v << 4) | (unsigned)d;

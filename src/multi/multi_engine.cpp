@@ -577,6 +577,11 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
               const auto dec = probe_live_pair_link(da, db, /*p2p_force_on=*/true, /*p2p_force_off=*/false);
               if (!dec.allow_bar1_p2p) {
                 tp_host = true;
+              } else if (const char* skip = std::getenv("VX_TP_P2P_SKIP_PRECHECK"); !(skip && std::atoi(skip) != 0)) {
+                // Decide before the stage is built: a stage constructed for P2P and downgraded to the
+                // host mailbox later decodes several times slower than one constructed with host=1.
+                std::string why;
+                if (!pcie_peer_preconditions(da, &why)) tp_host = true;
               }
             }
         }

@@ -10,6 +10,12 @@ endorsed by the upstream VoltaXceed or CUDAXceed authors.
   Upstream repository: https://github.com/wjsghk7664/VoltaXceed
 - **CUDAXceed v1.1.0** - Copyright (c) 2026 wjsghk7664 - MIT License.
   Upstream repository: https://github.com/wjsghk7664/CUDAXceed
+- **VoltaXceed v0.4.5** - Copyright (c) 2026 wjsghk7664 - MIT License.
+  Taken over: the expert products of prefill, run as several cuBLAS calls on
+  up to four CUDA streams at once. Held in `src/prefill/tpep_pf_ops.cu` and
+  `src/prefill/tpep_cublas.cuh`.
+  Commit of that release: `75ae2f4146c78e0fd0ff49590b145a1b2cbe2a0f`.
+  Sibalabs found the cause, ported the method to BeeFast and measured it.
 - Upstream base commit recorded on the server snapshot:
   `f4e014eb86e4bec1faa93aeb49112311f9664995`
   (`chore(v1.1.0): sync from CUDAXceed 004280d ...`).

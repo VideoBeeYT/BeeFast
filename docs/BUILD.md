@@ -220,6 +220,13 @@ Do not enable CUDA graphs on this fork's multi-GPU path unless you have
 verified them for your exact build. `VX_PF_DEBUG_MOE=1` exists as a temporary
 diagnostic for the cuBLAS MoE path and is not needed for normal runs.
 
+Prefill can spread the cuBLAS products of the experts over several CUDA
+streams at once; `VX_PF_FITQ_GEMM_STREAMS` holds that count as a whole
+number from 1 to 4. The default is 4, so no export is needed for normal
+runs; the value 1 runs them one after the other on one stream, as
+version 0.3.2 did. Every extra stream has its own cuBLAS handle and its
+own workspace of at most 4 MiB on each card.
+
 ## Serving
 
 The supported easy path is the installed CLI:

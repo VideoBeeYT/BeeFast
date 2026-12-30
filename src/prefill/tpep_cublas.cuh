@@ -102,6 +102,17 @@ struct TpCublasDev {
   size_t ws_bytes = 0;
   cudaStream_t ws_stream = nullptr;
   bool ws_bound = false;
+  // Extra cuBLAS lanes for bucketed MoE GEMMs: lane 0 reuses the caller stream and the main
+  // handle (so index 0 stays empty), lanes 1..3 add streams so that independent buckets can
+  // run side by side. Method taken from VoltaXceed v0.4.5 (wjsghk7664, MIT License).
+  static constexpr int kMaxGemmStreams = 4;
+  cudaStream_t gemm_st[kMaxGemmStreams] = {};
+  TpCublasApi::Handle gemm_h[kMaxGemmStreams] = {};
+  cudaEvent_t gemm_ev[kMaxGemmStreams] = {};
+  cudaEvent_t ev_gemm_start = nullptr;
+  void* gemm_ws = nullptr;
+  int n_gemm_streams = 1;
+  bool gemm_init_done = false;
   __half* w_f16 = nullptr;
   size_t w_cap = 0;  // elements of __half
   __half* x_hi = nullptr;

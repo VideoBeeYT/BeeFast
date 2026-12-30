@@ -4,6 +4,21 @@ All notable changes to BeeFast are documented here. Versions use semantic
 versioning and every release has a matching git tag and GitHub Release; see
 [docs/VERSIONS.md](docs/VERSIONS.md) for the progress table.
 
+## Unreleased
+
+### Changed
+
+- **Faster prefill, ported by Sibalabs:**
+  - The cuBLAS products of an expert layer now run on up to four CUDA
+    streams at once, no longer one after the other on one stream.
+  - The method is by wjsghk7664, from VoltaXceed v0.4.5 (MIT License,
+    see NOTICE.md); the v1.1.0 base of BeeFast does not have it.
+  - Measurement: 4,096-token prompt, median of warm runs 3 to 7, two
+    series: 6,555.0 and 6,547.7 tok/s, before 6,037.5 and 6,033.7 tok/s.
+    Rig: 2x Tesla V100-PCIE-16GB, 250 W cap on each card. The next token
+    is unchanged (23683). It takes 38 MiB more memory on each card.
+  - `VX_PF_FITQ_GEMM_STREAMS=1` switches it off; the default is 4.
+
 ## 0.3.2 - 2026-12-30
 
 ### Highlights

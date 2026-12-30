@@ -3168,6 +3168,76 @@ static inline void pf_tpep_cublas_bind_stream_locked(TpCublasDev& D, cudaStream_
   }
 }
 
+// Aux cuBLAS lanes, ported from VoltaXceed v0.4.5 by wjsghk7664 (MIT).
+static void pf_tpep_cublas_ensure_aux_lanes_locked(TpCublasDev& D) {
+  if (D.gemm_init_done) return;
+  D.gemm_init_done = true;
+
+  static const int want = [] {
+    const char* e = std::getenv("VX_PF_FITQ_GEMM_STREAMS");
+    const int v = (e && *e) ? std::atoi(e) : 4;
+    return std::clamp(v, 1, TpCublasDev::kMaxGemmStreams);
+  }();
+
+  auto& api = g_cublas_api;
+  if (want <= 1 || !api.create_fn || !api.set_stream_fn) return;
+
+  if (cudaEventCreateWithFlags(&D.ev_gemm_start, cudaEventDisableTiming) != cudaSuccess) {
+    (void)cudaGetLastError();
+    D.ev_gemm_start = nullptr;
+    return;
+  }
+
+  // Lane 0 keeps the main handle; the block is sliced for the remaining lanes.
+  size_t free_b = 0, tot_b = 0;
+  size_t ws_per = 0;
+  if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess) {
+    if (free_b >= (128ULL << 20)) ws_per = (4ULL << 20);
+    else if (free_b >= (48ULL << 20)) ws_per = (1ULL << 20);
+  }
+  if (ws_per > 0 && api.set_ws_fn) {
+    if (cudaMalloc(&D.gemm_ws, ws_per * static_cast<size_t>(want - 1)) != cudaSuccess) {
+      (void)cudaGetLastError();
+      D.gemm_ws = nullptr;
+      ws_per = 0;
+    }
+  }
+
+  int n_ok = 1;
+  for (int k = 1; k < want; ++k) {
+    if (cudaStreamCreateWithFlags(&D.gemm_st[k], cudaStreamNonBlocking) != cudaSuccess ||
+        cudaEventCreateWithFlags(&D.gemm_ev[k], cudaEventDisableTiming) != cudaSuccess ||
+        api.create_fn(&D.gemm_h[k]) != 0) {
+      (void)cudaGetLastError();
+      if (D.gemm_h[k] && api.destroy_fn) (void)api.destroy_fn(D.gemm_h[k]);
+      D.gemm_h[k] = nullptr;
+      if (D.gemm_ev[k]) { (void)cudaEventDestroy(D.gemm_ev[k]); D.gemm_ev[k] = nullptr; }
+      if (D.gemm_st[k]) { (void)cudaStreamDestroy(D.gemm_st[k]); D.gemm_st[k] = nullptr; }
+      break;
+    }
+    if (api.set_math_fn) (void)api.set_math_fn(D.gemm_h[k], TpCublasApi::MATH_TC);
+    // stream bind wipes any workspace already attached, so bind before attaching.
+    const int rc_st = api.set_stream_fn(D.gemm_h[k], D.gemm_st[k]);
+    int rc_ws = 0;
+    if (rc_st == 0 && api.set_ws_fn && D.gemm_ws && ws_per > 0) {
+      rc_ws = api.set_ws_fn(D.gemm_h[k],
+                            static_cast<uint8_t*>(D.gemm_ws) +
+                                static_cast<size_t>(k - 1) * ws_per,
+                            ws_per);
+    }
+    if (rc_st != 0 || rc_ws != 0) {
+      (void)cudaGetLastError();
+      if (api.destroy_fn) (void)api.destroy_fn(D.gemm_h[k]);
+      D.gemm_h[k] = nullptr;
+      if (D.gemm_ev[k]) { (void)cudaEventDestroy(D.gemm_ev[k]); D.gemm_ev[k] = nullptr; }
+      if (D.gemm_st[k]) { (void)cudaStreamDestroy(D.gemm_st[k]); D.gemm_st[k] = nullptr; }
+      break;
+    }
+    ++n_ok;
+  }
+  D.n_gemm_streams = n_ok;
+}
+
 // Vectorized FP16xFP16 -> FP32 FMA narrow-M kernels + fused epilogue (replaces padded cuBLAS TC + separate epi pass).
 __global__ void __launch_bounds__(256, 4) pf_f16_narrow_m4_epi_kernel(
     const __half* __restrict__ w_f16, const __half* __restrict__ x_hi,
@@ -6651,6 +6721,7 @@ bool pf_ampere_fitq_cublas_moe_available(int dev, int cc_major, uint32_t t_gu, u
   auto& S = g_fitq_moe_dev[dev];
   std::lock_guard<std::mutex> lk(S.mu);
   const bool ws_ok = pf_fitq_cublas_ensure_ws(S, n_local, H, ff, npos, n_f * k_keep);
+  if (ws_ok) { std::lock_guard<std::mutex> lk_aux(D.op_mu); pf_tpep_cublas_ensure_aux_lanes_locked(D); }
   if (dbg) std::fprintf(stderr, "[cublas avail] ws_ok=%d w_cap=%zu x_cap=%zu gu_cap=%zu h_cap=%zu inv_cap=%zu\n", (int)ws_ok, S.w_cap, S.x_cap, S.gu_cap, S.h_cap, S.inv_cap);
   return ws_ok;
 }
@@ -6875,6 +6946,43 @@ bool pf_ampere_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
         while (g1 < bn && n_arr[b0 + g1] == nb_cur) ++g1;
         bkts[nbkts++] = GemmBkt{g0, g1 - g0, nb_cur};
         g0 = g1;
+      }
+      if (nbkts >= 2 && D.n_gemm_streams >= 2 && D.ev_gemm_start) {
+        const int n_lane = std::min(nbkts, D.n_gemm_streams);
+        // Heaviest bucket first, then greedy least-loaded lane assignment.
+        std::sort(bkts, bkts + nbkts, [](const GemmBkt& x, const GemmBkt& y) {
+          return static_cast<int64_t>(x.cnt) * x.nb > static_cast<int64_t>(y.cnt) * y.nb;
+        });
+        int64_t lane_load[TpCublasDev::kMaxGemmStreams] = {};
+        VX_CK(cudaEventRecord(D.ev_gemm_start, s));
+        for (int k = 1; k < n_lane; ++k) {
+          VX_CK(cudaStreamWaitEvent(D.gemm_st[k], D.ev_gemm_start, 0));
+        }
+        int fail_rc = 0;
+        for (int bi = 0; bi < nbkts; ++bi) {
+          int pick = 0;
+          for (int k = 1; k < n_lane; ++k) {
+            if (lane_load[k] < lane_load[pick]) pick = k;
+          }
+          lane_load[pick] += static_cast<int64_t>(bkts[bi].cnt) * bkts[bi].nb;
+          TpCublasApi::Handle h = (pick == 0) ? D.handle : D.gemm_h[pick];
+          const int rc = api.gemm_batched_ex_fn(
+              h, TpCublasApi::OP_T, TpCublasApi::OP_N,
+              M_dim, bkts[bi].nb, K_dim, &one,
+              const_cast<const void* const*>(d_A_base + bkts[bi].g0), TpCublasApi::R_16F, K_dim,
+              const_cast<const void* const*>(d_B_base + b0 + bkts[bi].g0), TpCublasApi::R_16F, K_dim,
+              &zero, d_C_base + b0 + bkts[bi].g0, TpCublasApi::R_16F, M_dim,
+              bkts[bi].cnt, TpCublasApi::COMPUTE_32F, TpCublasApi::GEMM_DEFAULT_TC);
+          if (rc != 0) {
+            fail_rc = rc;
+            break;
+          }
+        }
+        for (int k = 1; k < n_lane; ++k) {
+          VX_CK(cudaEventRecord(D.gemm_ev[k], D.gemm_st[k]));
+          VX_CK(cudaStreamWaitEvent(s, D.gemm_ev[k], 0));
+        }
+        return fail_rc;
       }
       for (int bi = 0; bi < nbkts; ++bi) {
         const int rc = api.gemm_batched_ex_fn(

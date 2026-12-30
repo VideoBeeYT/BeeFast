@@ -241,6 +241,14 @@ shorter exchange of rows at its start and at its end. The value 0 for
 gets one line on the transfers of every run, and it says how many passes
 were halved. No export is needed for normal runs.
 
+`vx-prefill prefill` with `--logits-out NAME` writes the logits of every
+row, one file for each prompt; the first file is `NAME.0.f32`. With
+`--kl-ref FILE` it compares them with such a file. Both options now also
+work on two cards (TP-EP). The comparison prints `FAIL` when the number of
+rows differs or when the mean KL is above `0.001`. On two cards
+`VX_PF_LOGITS_LAST=1` keeps only the last row of a prompt, so both files
+of a comparison need the same setting.
+
 ## Serving
 
 The supported easy path is the installed CLI:

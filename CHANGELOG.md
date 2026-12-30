@@ -34,6 +34,14 @@ versioning and every release has a matching git tag and GitHub Release; see
     another smallest number of rows, never below 512. On systems other
     than Linux every pass is read in one piece.
 
+### Added
+
+- **Logits of prefill can be written and compared on two cards, by Sibalabs:**
+  - `--logits-out` and `--kl-ref` of `vx-prefill prefill` now also
+    work on two cards (TP-EP); until now they worked on one card only.
+  - With `VX_PF_LOGITS_LAST=1` on two cards, only the last row
+    of a prompt is written.
+
 ## 0.3.2 - 2026-12-30
 
 ### Highlights

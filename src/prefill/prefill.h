@@ -181,7 +181,8 @@ struct PfHybridGroup {
 PfTimes pf_run_tpep_stages(const std::vector<Engine*>& stages,
                            const std::vector<PfRequest>& base_reqs,
                            bool host_link,
-                           int32_t* next_out = nullptr);
+                           int32_t* next_out = nullptr,
+                           std::vector<PfRequest>* done_out = nullptr);
 PfTimes pf_run_hybrid_stages(const std::vector<Engine*>& stages,
                              const std::vector<PfHybridGroup>& groups,
                              const std::vector<PfRequest>& base_reqs,

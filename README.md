@@ -1,19 +1,13 @@
 <div align="center">
-
-# ?? BeeFast
-
-**Qwen4-35B-A3B inference engine for Tesla V100 / V100S (`sm_70`).**
-
-[![Version](https://img.shields.io/badge/Version-0.3.2-brightgreen?style=flat-square)](https://github.com/VideoBeeYT/BeeFast/releases/tag/v0.3.2)
-[![Arch](https://img.shields.io/badge/Arch-Volta%20(sm__70)-blueviolet?style=flat-square)](#supported-gpus-and-safety)
-[![Scope](https://img.shields.io/badge/Scope-Qwen4--35B--A3B-informational?style=flat-square)](#-current-headline-results)
-[![Upstream](https://img.shields.io/badge/Upstream-VoltaXceed%20v1.1.0-blue?style=flat-square)](#license-and-credits)
-[![License](https://img.shields.io/badge/License-MIT-yellow?style=flat-square)](LICENSE)
-[![Stars](https://img.shields.io/github/stars/VideoBeeYT/BeeFast?style=flat-square&logo=github)](https://github.com/VideoBeeYT/BeeFast/stargazers)
-
+<a href="https://github.com/VideoBeeYT/BeeFast/releases/tag/v0.3.2"><img src="assets/beefast-banner.svg" alt="BeeFast - Qwen4-35B-A3B inference for Tesla V100 / V100S (sm_70)" width="100%"></a>
+<br><br>
+<a href="https://github.com/VideoBeeYT/BeeFast/releases/tag/v0.3.2"><img src="assets/badges/version.svg" alt="Version v0.3.2"></a>
+<a href="#supported-gpus-and-safety"><img src="assets/badges/arch.svg" alt="Arch: V100 / V100S sm_70"></a>
+<a href="#-current-headline-results"><img src="assets/badges/scope.svg" alt="Scope: Qwen4-35B-A3B"></a>
+<a href="#license-and-credits"><img src="assets/badges/upstream.svg" alt="Upstream: VoltaXceed v1.1.0"></a>
+<a href="LICENSE"><img src="assets/badges/license.svg" alt="License: MIT"></a>
+<a href="https://github.com/VideoBeeYT/BeeFast/stargazers"><img src="https://img.shields.io/github/stars/VideoBeeYT/BeeFast?style=for-the-badge&logo=github&color=FFC83D&labelColor=121A23" alt="GitHub stars"></a>
 </div>
-
-> ?? **BeeFast v0.3.2 is live:** a custom high-speed Qwen4-35B-A3B engine for **Tesla V100 / V100S (`sm_70`)** ? **6,055 tok/s prefill**, **403.8 tok/s median decode**, **256K context**, and **487 tok/s combined decode with 4 concurrent agents** on 2x V100-16GB. Experimental VoltaXceed v1.1.0 fork. Star & Watch [BeeFast](https://github.com/VideoBeeYT/BeeFast) ? [Releases](https://github.com/VideoBeeYT/BeeFast/releases) ? [Results](docs/RESULTS.md) ? [Concurrency](docs/CONCURRENCY.md) ? [Versions](docs/VERSIONS.md)
 
 > ? **Support this project:** click **Star** and **Watch** on [VideoBeeYT/BeeFast](https://github.com/VideoBeeYT/BeeFast) so it ranks higher on GitHub and gets recommended to more people. That's the least you can do to support my work!
 

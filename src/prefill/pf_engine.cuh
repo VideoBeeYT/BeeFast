@@ -32,6 +32,7 @@
 #include "arch/blackwell/bw_moe_kernels_sm120.h"
 #endif
 #include "prefill/prefill.h"
+#include "prefill/pf_turns.h"
 #include "prefill/pf_wave2_policy.h"
 #include "prefill/tpep_cublas_policy.h"
 #include "prefill/tpep_pf_ops.h"
@@ -172,6 +173,28 @@ struct PfTpEp {
       cv.wait(lk, [&] { return abort || gen != my_gen; });
       if (abort) fail("prefill tp_ep: another rank failed");
     }
+  }
+  // Per-meeting tally of the yes votes and the answer of the current meeting.
+  int agree_yes = 0;
+  bool agree_val = false;
+
+  // All ranks vote; true comes back everywhere when every rank voted yes.
+  bool agree(bool yes) {
+    std::unique_lock lk(m);
+    if (abort) fail("prefill tp_ep: another rank failed");
+    if (yes) ++agree_yes;
+    const uint64_t my_gen = gen;
+    if (++arrived == world) {
+      agree_val = agree_yes == world;
+      arrived = 0;
+      agree_yes = 0;
+      ++gen;
+      cv.notify_all();
+    } else {
+      cv.wait(lk, [&] { return abort || gen != my_gen; });
+      if (abort) fail("prefill tp_ep: another rank failed");
+    }
+    return agree_val;
   }
   void stop() {
     {
@@ -315,6 +338,7 @@ struct Prefiller::Impl {
     pp_h_stage_bytes[0] = pp_h_stage_bytes[1] = 0;
   }
   PfTpEp* tpep = nullptr;  // TP+EP lockstep prefill coordinator (non-null during run_hch_prefill_tpep)
+  PfTurns turns;  // the two halves of a pass, which take turns
   PfTpEpView tpep_view{};
   uint64_t tpep_seq = 0, tpep_lseq = 0;
   float* ybuf_ar[2] = {nullptr, nullptr};
@@ -1072,7 +1096,7 @@ struct Prefiller::Impl {
         ? static_cast<size_t>((I.ple_rows * static_cast<int64_t>(sizeof(int64_t)) + 15) / 16 * 16)
         : static_cast<size_t>((I.ple_rows * I.ple_row_bytes + 16 + 15) / 16 * 16);
     VX_CK(cudaEventCreateWithFlags(&ev_in, cudaEventDisableTiming));
-    ensure_pass_input(pass_input_cap_bytes(C, nsub_max));
+    ensure_pass_input(pass_input_cap_bytes(C, std::max(nsub_max, 2)));  // a pass in halves uses two blocks
     if (mtp_batch_env() && (I.last_stage || (I.tp_dense_active && I.le == I.n_model_layers))) {  // VX_S4_MTP_BATCH: last stage or terminal lockstep TP+EP MTP
       mtp_hdr = alloc<exec::WindowHeader>(1);
       const exec::WindowHeader mh{S, 0, 0, 0};
@@ -1724,6 +1748,11 @@ struct Prefiller::Impl {
     std::vector<cudaEvent_t> idx_ev;  // [sub-chunk QSA]: start, end of pf_idx on cs
     double t_logits = 0;  // the last pass's head logits are on the host (since t_start)
     bool ahead = false;                    // VX_PF_PREP_AHEAD in this advance() call (it runs every layer left)
+    bool all_layers = false;               // run_advance() does every layer left in this call
+    bool halves = false;                   // pass is handled as two blocks alternating
+    int halved_passes = 0;                  // passes whose rows were split into two blocks
+    int half_in = -1;                      // last layer fed by the other card for the second half
+    int experts_at = -1;                   // last layer whose experts ran for both halves
     int pre_passes = 0;                    //   passes whose rows came from the helper
     double tier_read_s = 0;
     uint64_t tier_batches = 0, tier_read_bytes = 0;
@@ -2313,6 +2342,47 @@ struct Prefiller::Impl {
       throw;
     }
   }
+  // Rows of the leading half: half of the rows rounded up, then up to a multiple of 64.
+  static int half_rows(int rows) {
+    if (rows <= 0) return 0;
+    const int h = (rows + 1) / 2;
+    return ((h + 63) / 64) * 64;
+  }
+  // On a split pass the final multiply stores attention into ds while still reading ob2 or att;
+  // all three live in one scratch block, so both inputs must end below ds or passes stay unsplit.
+  bool attn_input_below_ds() const {
+    const size_t rows = static_cast<size_t>(half_rows(S));
+    const size_t ob2_len = rows * static_cast<size_t>(D.v_heads) * static_cast<size_t>(D.vd);
+    const size_t att_len = rows * static_cast<size_t>(D.q_heads) * static_cast<size_t>(D.hd);
+    const float* const ob2_end = ob2 + ob2_len;
+    const float* const att_end = att + att_len;
+    return ob2_end <= ds && att_end <= ds;
+  }
+  // Called once per pass on every rank; the verdict has to come out equal on all of them.
+  bool pass_in_halves(const std::vector<Piece>& ps, bool far_allowed) {
+    Run& R = *run_;
+    if (tpep == nullptr) return false;
+    if (!PfTurns::kUsable) return false;
+    const int floor_rows = pf_tpep_halves_min_rows();
+    if (floor_rows <= 0 || R.rows < floor_rows) return false;
+    if (R.rows > R.SR) return false;
+    const bool mine =
+        R.all_layers && pp == nullptr &&
+        ps.size() == 1 && R.NL >= 3 &&
+        !(R.dR > 0 && R.pi == 0) &&
+        (!(*R.reqs)[ps[0].ri].hch.d2_taps_needed ||
+         (*R.reqs)[ps[0].ri].hch.d2_tap_attn_mix) &&
+        !far_allowed &&
+        tpep_view.world == 2 && tpep_view.host_mode == 0 && I.tp_dense_active &&
+        pf_tpep_sp_enabled() && rbuf_ar[0] != nullptr &&
+        rbuf_ar[1] != nullptr && sbuf.empty() &&
+        dbg == nullptr && dbg_rl == nullptr && !cfg.timing &&
+        !pf_repro_or_exact() && !eff_hilo() &&
+        pf_tpep_fp16_wire_enabled(false) &&
+        attn_input_below_ds() &&
+        pf_tpep_halves_prepare(I.cfg.device, tpep_view, half_rows(S), D.n_used);
+    return tpep->agree(mine);
+  }
   void pass_begin() {
     finish_readers();  // no prior HCH/held consumer may outlive buffer reuse
     ++buffer_generation;
@@ -2347,10 +2417,15 @@ struct Prefiller::Impl {
     const int env_far_head = (s_far_head && *s_far_head) ? std::atoi(s_far_head) : -1;
     const char* s_far_keep2 = std::getenv("VX_PF_FAR_KEEP2");
     const int env_far_keep2 = (s_far_keep2 && *s_far_keep2) ? std::atoi(s_far_keep2) : -1;
-    for (int r0 = 0; r0 < R.rows; r0 += R.SR) {
+    R.halves = pass_in_halves(ps, far_allowed);
+    if (R.halves) ++R.halved_passes;
+    R.half_in = -1;
+    R.experts_at = -1;
+    const int block_rows = R.halves ? half_rows(R.rows) : R.SR;
+    for (int r0 = 0; r0 < R.rows; r0 += block_rows) {
       Sub sb;
       sb.r0 = r0;
-      sb.n = std::min(R.SR, R.rows - r0);
+      sb.n = std::min(block_rows, R.rows - r0);
       sb.far = far_allowed;
       sb.very_far = far_allowed;
       for (size_t k = 0; k < ps.size(); ++k) {
@@ -2655,18 +2730,100 @@ struct Prefiller::Impl {
     VX_CK(cudaEventRecord(pp->st[pp_k].in_done_ranks[static_cast<size_t>(pp_rank)][static_cast<size_t>(p)], cs));
     pp->mark_in(pp_k, pp_rank, p);
   }
-  void pass_layer(int l) {
+  // covers own rows, the few rows before them and the last rows of the block
+  bool strips_enough(const Sub& sb, int back) const {
+    if (run_ == nullptr || !run_->halves) return false;
+    if (back > 16) return false;
+    if (tpep_view.host_mode != 0) return false;
+    if (sb.ng != 1) return false;
+    if (run_ != nullptr && run_->ride) return false;
+    return sb.n >= 64 * tpep_view.world;
+  }
+  // Fourth swap of a layer: the experts' sums travel back to their owners.
+  // The norm of the next layer is folded into that swap when its rows allow it.
+  void sp_layer_end(int l, int k, int half, int n, float* hy) {
     Run& R = *run_;
+    const uint64_t mseq = ++tpep_seq;
+    pf_tpep_halves_wire_free(I.cfg.device, mseq, cs);
+    const int mslot = static_cast<int>(mseq & 1ull);
+    const int sh_sharded = (l < static_cast<int>(I.tp_sh_sharded.size()) && I.tp_sh_sharded[l]) ? 1 : 0;
+    static const bool env_fuse_rs_norm = [] {
+      const char* s = std::getenv("VX_PF_FUSE_RS_NORM");
+      return (s && *s) ? std::atoi(s) != 0 : true;
+    }();
+    int nxt_lo = 0, nxt_nloc = 0;
+    pf_tpep_sp_range(tpep_view.rank, tpep_view.world, n, nxt_lo, nxt_nloc);
+    const bool half_ok = (half < 0) ? (R.nsub == 1) : (l + 2 < R.NL);
+    const bool can_fuse_next = env_fuse_rs_norm && half_ok && l + 1 < R.NL && (l + 1) != I.ple_layer &&
+                               !R.ride && ((D.H & 3) == 0) && D.H <= 4096 && D.HC <= 8 &&
+                               I.L[l + 1].hc_attn.norm != nullptr && can_hc_f16_io(I.L[l + 1].hc_attn, nxt_nloc);
+    R.sp_norm_ready = can_fuse_next &&
+        pf_tpep_try_moe_combine_rs_inject_hc_norm(tpep_view, mslot, mseq, n, yfx, sg, ds, sh_sharded,
+                                                  inj, hy, eff_hilo(), cs, pf_repro_or_exact(),
+                                                  D, I.L[l + 1].hc_attn.norm, normed);
+    if (!R.sp_norm_ready) {
+      pf_tpep_moe_combine_rs_inject(tpep_view, mslot, mseq, n, yfx, sg, ds, sh_sharded,
+                                    inj, hy, eff_hilo(), cs, pf_repro_or_exact());
+    }
+    R.sp_dirty[k] = 1;
+  }
+  // Two halves of the pass take turns: while one travels over the bus the card
+  // works on the other one; the experts serve the rows of both.
+  void pass_halves() {
+    Run& R = *run_;
+    float* mf0 = mixed;
+    float* if0 = inj;
+    float* wf0 = wts;
+    float* sf0 = sg;
+    float* df0 = ds;
+    int32_t* cf0 = chosen;
+    unsigned long long* yf0 = yfx;
+    struct Clr {
+      int dev;
+      ~Clr() { pf_tpep_halves_set(dev, nullptr); }
+    } clr{I.cfg.device};
+    auto place = [&](int h) {
+      const size_t r0 = static_cast<size_t>(R.subs[h].r0);
+      mixed = mf0 + r0 * static_cast<size_t>(D.H);
+      inj = if0 + r0 * static_cast<size_t>(D.HC);
+      wts = wf0 + r0 * static_cast<size_t>(D.n_used);
+      sg = sf0 + r0;
+      ds = df0 + r0 * static_cast<size_t>(D.H);
+      chosen = cf0 + r0 * static_cast<size_t>(D.n_used);
+      yfx = yf0 + r0 * static_cast<size_t>(D.H);
+    };
+    void (*meet)(void*) = +[](void* p) { static_cast<PfTpEp*>(p)->host_barrier(); };
+    PfTpEpHalves hk{PfTurns::turn_fn, (void*)&turns, meet, tpep};
+    pf_tpep_halves_set(I.cfg.device, &hk);
+    turns.run(
+      [&](int h) {
+        for (int l = 0; l + 1 < R.NL; ++l) {
+          pass_layer(l, h);
+          if (h == 0 && l == 0 && R.ahead && !tier_owner && prep_defer &&
+              static_cast<size_t>(R.pi) + 1 < R.passes.size() && pre.pi != static_cast<int>(R.pi) + 1)
+            pre_start(static_cast<int>(R.pi) + 1);
+        }
+      },
+      [&](int h) { place(h); });
+  }
+  void pass_layer(int l, int half = -1) {
+    Run& R = *run_;
+    if (half < 0 && R.halves && l + 1 < R.NL) {
+      if (l == 0) pass_halves();
+      return;
+    }
     if (l == 0) R.sp_norm_ready = false;
     if (l == 0 && (!tpep || tpep_view.rank == 0)) pf_tpep_prof_set_dev(I.cfg.device);
     const int g = static_cast<int>(R.pi) * R.NL + l, b = g % cfg.bufs;
     const LayerW& w = I.L[l];
-    pf_eptr_kernel<<<(D.n_expert + 127) / 128, 128, 0, cs>>>(d_stream_vram + static_cast<size_t>(l) * D.n_expert,
-                                                             d_soff + static_cast<size_t>(l) * D.n_expert,
-                                                             sbuf.empty() ? 0ull : reinterpret_cast<uint64_t>(sbuf[b]), D.n_expert, eptr);
+    if (half != 1)
+      pf_eptr_kernel<<<(D.n_expert + 127) / 128, 128, 0, cs>>>(d_stream_vram + static_cast<size_t>(l) * D.n_expert,
+                                                               d_soff + static_cast<size_t>(l) * D.n_expert,
+                                                               sbuf.empty() ? 0ull : reinterpret_cast<uint64_t>(sbuf[b]), D.n_expert, eptr);
     VX_CK(cudaGetLastError());
     bool waited = false;
     for (int k = 0; k < R.nsub; ++k) {
+      if (half >= 0 && k != half) continue;
       const Sub& sb = R.subs[k];
       const int n = sb.n;
       const exec::WindowHeader* hk = R.dh + 1 + k;
@@ -2679,8 +2836,10 @@ struct Prefiller::Impl {
       if (l == I.ple_layer) {  // PLE: emb -> mixed, key -> normed, value -> ybuf, gvn -> mw (all free here)
         if (tpep && R.sp_dirty[k]) {
           const uint64_t hseq = ++tpep_seq;
-          ++tpep_seq;  // pf_tpep_allgather_hyper uses 2 barriers: hseq and hseq+1
-          pf_tpep_allgather_hyper(tpep_view, hseq, sb.r0, n, cur_hyper(), cs);
+          ++tpep_seq;  // either exchange uses 2 barriers: hseq and hseq+1
+          const int back = (I.ple_kernel - 1) * I.ple_ngram;
+          if (strips_enough(sb, back)) pf_tpep_hyper_strips(tpep_view, hseq, sb.r0, n, cur_hyper(), cs);
+          else pf_tpep_allgather_hyper(tpep_view, hseq, sb.r0, n, cur_hyper(), cs);
           R.sp_dirty[k] = 0;
         }
         if (I.d_ple_tab != nullptr) {
@@ -2698,6 +2857,8 @@ struct Prefiller::Impl {
                                       static_cast<size_t>(I.ple_value.nrows) * static_cast<size_t>(I.ple_value.ncols));
         prep_dense(mixed, D.H, D.H, n, PA, ple_w, ple_native, ple_cublas);
         gemm(I.ple_key, PA, n, normed, D.HCH);
+        // the wire buffer doubles as scratch; wait until the peer is done reading it
+        pf_tpep_halves_wire_free(I.cfg.device, tpep_seq + 1ull, cs);
         float* ple_y = (tpep && tpep_view.host_mode == 0 && ybuf_ar[1])
                            ? ybuf_ar[static_cast<int>((tpep_seq + 1ull) & 1ull)]
                            : ybuf;
@@ -2719,6 +2880,7 @@ struct Prefiller::Impl {
         int r_lo = 0, n_loc = 0;
         pf_tpep_sp_range(tpep_view.rank, tpep_view.world, n, r_lo, n_loc);
         const uint64_t ag1_seq = ++tpep_seq;
+        pf_tpep_halves_wire_free(I.cfg.device, ag1_seq, cs);
         const int ag1_slot = static_cast<int>(ag1_seq & 1ull);
         const bool norm_pre = R.sp_norm_ready;
         R.sp_norm_ready = false;
@@ -2745,13 +2907,15 @@ struct Prefiller::Impl {
         return (s && *s) ? std::atoi(s) != 0 : true;
       }();
       const bool attn_o_f16_direct = attn_wire_fp16 && attn_o_f16_env && tpep_view.host_mode == 0 && !dbg && !dbg_rl &&
-                                     !eff_hilo() && !R.any_d2_taps && R.nsub == 1;
+                                     !eff_hilo() && !R.any_d2_taps && (R.nsub == 1 || half >= 0);
       bool attn_o_f16_done = false;
       const bool qsa_kv_only = (w.kind != model::LayerKind::GDN) && R.last_dead_opt && (l == R.NL - 1) && (sb.ffn_n <= 0);
       if (tpep && !qsa_kv_only) {
         ar_seq = ++tpep_seq;
+        pf_tpep_halves_wire_free(I.cfg.device, ar_seq, cs);
         ar_slot = static_cast<int>(ar_seq & 1ull);
         attn_y = attn_wire_fp16 ? ybuf_ar[ar_slot ^ 1] : ybuf_ar[ar_slot];
+        if (half >= 0) attn_y = ds;  // peer can still read either buffer
       }
       if (w.kind == model::LayerKind::GDN) {
         const bool gdn_in_native = w_native_or_f32_ok(w.qkv) && w_native_or_f32_ok(w.z) &&
@@ -3071,7 +3235,7 @@ struct Prefiller::Impl {
         }();
         int ar_lo = 0, ar_nloc = 0;
         pf_tpep_sp_range(tpep_view.rank, tpep_view.world, n, ar_lo, ar_nloc);
-        const bool can_fuse_ffn_norm = env_fuse_rs_norm && !term_dead_pre && !R.ride && R.nsub == 1 &&
+        const bool can_fuse_ffn_norm = env_fuse_rs_norm && !term_dead_pre && !R.ride && (R.nsub == 1 || half >= 0) &&
                                        ((D.H & 3) == 0) && D.H <= 4096 && D.HC <= 8 && w.hc_ffn.norm != nullptr &&
                                        can_hc_f16_io(w.hc_ffn, ar_nloc);
         if (can_fuse_ffn_norm &&
@@ -3106,10 +3270,12 @@ struct Prefiller::Impl {
       if (term_dead && tpep && R.sp_dirty[k]) {
         const uint64_t hseq = ++tpep_seq;
         ++tpep_seq;
-        pf_tpep_allgather_hyper(tpep_view, hseq, sb.r0, n, cur_hyper(), cs);
+        const int back = sb.r0 + n - sb.ffn_r0;
+        if (strips_enough(sb, back)) pf_tpep_hyper_strips(tpep_view, hseq, sb.r0, n, cur_hyper(), cs);
+        else pf_tpep_allgather_hyper(tpep_view, hseq, sb.r0, n, cur_hyper(), cs);
         R.sp_dirty[k] = 0;
       }
-      const int n_f = term_dead ? sb.ffn_n : n;
+      int n_f = term_dead ? sb.ffn_n : n;
       const exec::WindowHeader* hk_f = term_dead ? (R.dh + R.lffn_hdr0 + k) : hk;
       const exec::WindowHeader* hc_f = term_dead ? (R.dh + R.lffn_hdr0 + R.nsub + k) : hc;
       float* hy_f = term_dead ? (cur_hyper() + static_cast<size_t>(sb.ffn_r0) * D.HCH) : hy;
@@ -3146,6 +3312,7 @@ struct Prefiller::Impl {
         int r_lo = 0, n_loc = 0;
         pf_tpep_sp_range(tpep_view.rank, tpep_view.world, n_f, r_lo, n_loc);
         const uint64_t ag2_seq = ++tpep_seq;
+        pf_tpep_halves_wire_free(I.cfg.device, ag2_seq, cs);
         const int ag2_slot = static_cast<int>(ag2_seq & 1ull);
         const bool fp16_w = pf_tpep_fp16_wire_enabled(eff_hilo());
         float* mix_loc = fp16_w ? (mixed + static_cast<size_t>(r_lo) * D.H) : ybuf_ar[ag2_slot];
@@ -3173,6 +3340,19 @@ struct Prefiller::Impl {
         }
         VX_CK(cudaGetLastError());
         pf_tpep_ag_ffn(tpep_view, ag2_slot, ag2_seq, n_f, k_keep, mixed, chosen, wts, sg, eff_hilo(), cs);
+        if (half >= 0) {
+          if (k_keep != D.n_used) fail("full expert rows required for split passes");
+          if (half == 1) {
+            R.half_in = l;
+            while (R.experts_at < l) turns.turn();
+            sp_layer_end(l, k, half, n, hy);
+            continue;
+          }
+          // One expert launch serves both halves.
+          while (R.half_in < l) turns.turn();
+          n_f = R.rows;
+          hk_f = R.dh;
+        }
         const bool sh_native = w_native_dense_ok(w.gate_sh) && w_native_dense_ok(w.up_sh);
         const bool sh_cublas = w_cublas_dense_ok(w.gate_sh) && w_cublas_dense_ok(w.up_sh);
         const bool is_r128_gu = quant::fitq::is_fitq(static_cast<int>(w.t_gu)) || ggml_is_vxq2(w.t_gu) || ggml_is_atxq(w.t_gu);
@@ -3529,26 +3709,11 @@ struct Prefiller::Impl {
         if (used_fitq_cublas_moe) {
           pf_ampere_fitq_cublas_to_yfx(I.cfg.device, n_f, k_keep, wts, D.H, yfx, cs);
         }
-        const uint64_t mseq = ++tpep_seq;
-        const int mslot = static_cast<int>(mseq & 1ull);
-        const int sh_sharded = (l < static_cast<int>(I.tp_sh_sharded.size()) && I.tp_sh_sharded[l]) ? 1 : 0;
-        static const bool env_fuse_rs_norm = [] {
-          const char* s = std::getenv("VX_PF_FUSE_RS_NORM");
-          return (s && *s) ? std::atoi(s) != 0 : true;
-        }();
-        int nxt_lo = 0, nxt_nloc = 0;
-        pf_tpep_sp_range(tpep_view.rank, tpep_view.world, n_f, nxt_lo, nxt_nloc);
-        const bool can_fuse_next = env_fuse_rs_norm && R.nsub == 1 && l + 1 < R.NL && (l + 1) != I.ple_layer &&
-                                   !R.ride && ((D.H & 3) == 0) && D.H <= 4096 && D.HC <= 8 &&
-                                   I.L[l + 1].hc_attn.norm != nullptr && can_hc_f16_io(I.L[l + 1].hc_attn, nxt_nloc);
-        R.sp_norm_ready = can_fuse_next &&
-            pf_tpep_try_moe_combine_rs_inject_hc_norm(tpep_view, mslot, mseq, n_f, yfx, sg, ds, sh_sharded,
-                                                      inj, hy_f, eff_hilo(), cs, pf_repro_or_exact(),
-                                                      D, I.L[l + 1].hc_attn.norm, normed);
-        if (!R.sp_norm_ready) {
-          pf_tpep_moe_combine_rs_inject(tpep_view, mslot, mseq, n_f, yfx, sg, ds, sh_sharded, inj, hy_f, eff_hilo(), cs, pf_repro_or_exact());
+        if (half == 0) {
+          R.experts_at = l;
+          n_f = n;
         }
-        R.sp_dirty[k] = 1;
+        sp_layer_end(l, k, half, n_f, hy_f);
       } else if (tpep) {
         if (used_fitq_cublas_moe) {
           pf_ampere_fitq_cublas_to_yfx(I.cfg.device, n_f, k_keep, wts, D.H, yfx, cs);
@@ -4178,6 +4343,7 @@ struct Prefiller::Impl {
                    ext_q8_ws.base ? &ext_q8_ws : nullptr);
     try {
     R.ahead = prep_ahead && layers >= run_layers_left();  // P: only when this call runs every layer left
+    R.all_layers = layers >= run_layers_left();
     for (int k = 0; k < layers && R.pi < R.passes.size(); ++k) {
       if (!R.in_pass) pass_begin(), R.in_pass = true;
       pass_layer(R.l++);
@@ -4311,8 +4477,8 @@ struct Prefiller::Impl {
       q.pos = v.pos, q.last_eos = v.last_eos;
       q.hist.resize(v.hist);
     }
-    std::fprintf(stderr, "prefill transfers: run %llu complete, passes %d, H2D %.0f bytes, copy %.6f s\n",
-                 static_cast<unsigned long long>(run_epoch), R.T.passes, R.T.link_bytes, R.T.link_s);
+    std::fprintf(stderr, "prefill transfers: run %llu complete, passes %d (%d halved), H2D %.0f bytes, copy %.6f s\n",
+                 static_cast<unsigned long long>(run_epoch), R.T.passes, R.halved_passes, R.T.link_bytes, R.T.link_s);
     if (times_level > 0) {  // VX_PF_TIMES (pf_executor): the run split from in-stream events / stamps, no tracer
       double gdn = 0, qsa = 0;
       for (size_t l = 0; l < R.T.layer_s.size() && l < I.L.size(); ++l)

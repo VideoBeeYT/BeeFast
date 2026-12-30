@@ -18,6 +18,21 @@ versioning and every release has a matching git tag and GitHub Release; see
     Rig: 2x Tesla V100-PCIE-16GB, 250 W cap on each card. The next token
     is unchanged (23683). It takes 38 MiB more memory on each card.
   - `VX_PF_FITQ_GEMM_STREAMS=1` switches it off; the default is 4.
+- **Faster prefill read in two halves, by Sibalabs:**
+  - On two cards with `--stage-link p2p` and `--opt-in pf_hi`, a pass
+    holding one prompt and 2,048 to 4,096 rows is read in two halves
+    that take turns; while the rows of one half travel between the
+    cards, the card computes the other half.
+  - At the start of such a pass 16 rows travel, no longer the whole
+    lane state of 67 MB each way; at its end too, when only the last
+    row is wanted.
+  - Measured on a 4,096-token prompt, median of warm runs 2 to 4, two
+    series: 7,710.9 and 7,703.6 tok/s, with the four streams alone 6,541.8 and
+    6,528.0 tok/s. Rig: 2x Tesla V100-PCIE-16GB, 250 W cap on each card.
+    The next token is unchanged.
+  - `VX_PF_HALVES=0` switches both off; `VX_PF_HALVES_MIN_ROWS` sets
+    another smallest number of rows, never below 512. On systems other
+    than Linux every pass is read in one piece.
 
 ## 0.3.2 - 2026-12-30
 

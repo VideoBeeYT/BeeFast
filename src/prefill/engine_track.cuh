@@ -521,9 +521,9 @@ void run_hch_prefill_tpep(const std::vector<gpu::Engine::Impl*>& stages, std::ve
     v.local_timeout = ek->tpep_timeout;
     v.term_logits = host_link ? hs.term_logits : term_ex->logits;
     v.term_logits_flag = term_ex->tpep_lflag;
+    v.host_barrier_fn = host_barrier_cb;
+    v.host_barrier_ctx = &coord;
     if (host_link) {
-      v.host_barrier_fn = host_barrier_cb;
-      v.host_barrier_ctx = &coord;
       v.local_ybuf[0] = ek->ybuf_ar[0];
       v.local_ybuf[1] = ek->ybuf_ar[1];
       v.local_rbuf[0] = ek->rbuf_ar[0];
@@ -849,9 +849,9 @@ void run_hch_prefill_hybrid(const std::vector<gpu::Engine::Impl*>& stages,
         v.local_timeout = ek->tpep_timeout;
         v.term_logits = is_term_g ? (grp.host_link ? hs->term_logits : term_ex->logits) : nullptr;
         v.term_logits_flag = is_term_g ? term_ex->tpep_lflag : nullptr;
+        v.host_barrier_fn = host_barrier_cb;
+        v.host_barrier_ctx = &coord;
         if (grp.host_link) {
-          v.host_barrier_fn = host_barrier_cb;
-          v.host_barrier_ctx = &coord;
           v.local_ybuf[0] = ek->ybuf_ar[0];
           v.local_ybuf[1] = ek->ybuf_ar[1];
           v.local_rbuf[0] = ek->rbuf_ar[0];

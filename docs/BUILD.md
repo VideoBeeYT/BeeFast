@@ -227,6 +227,20 @@ runs; the value 1 runs them one after the other on one stream, as
 version 0.3.2 did. Every extra stream has its own cuBLAS handle and its
 own workspace of at most 4 MiB on each card.
 
+Prefill on two cards over the direct link reads a pass in two halves that
+take turns. While the rows of one half travel between the cards, the card
+computes the other half. The halves need `--stage-link p2p` and
+`--opt-in pf_hi`, and `beefast bench prefill` sets both by itself. They
+are used when the pass holds one prompt and 2048 to 4096 rows. Every other
+pass runs in one piece, as version 0.3.2 did, and on systems other than
+Linux every pass does. `pass_in_halves` in `src/prefill/pf_engine.cuh`
+holds the full list of conditions. `VX_PF_HALVES_MIN_ROWS` sets another
+smallest number of rows, never below 512. A pass in halves also has a
+shorter exchange of rows at its start and at its end. The value 0 for
+`VX_PF_HALVES` switches the halves and the shorter exchange off. The log
+gets one line on the transfers of every run, and it says how many passes
+were halved. No export is needed for normal runs.
+
 ## Serving
 
 The supported easy path is the installed CLI:

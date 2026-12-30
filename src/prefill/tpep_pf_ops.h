@@ -38,7 +38,7 @@ struct PfTpEpView {
   float* term_logits = nullptr;         // terminal rank: [logit_rows * vocab_full]
   uint64_t* term_logits_flag = nullptr; // terminal rank: [2][world][kPfTpFlagStride64]
   // Copy-Engine DMA + 4-rank parallel host AVX2/F16C staging (host_mode != 0)
-  void (*host_barrier_fn)(void*) = nullptr;
+  void (*host_barrier_fn)(void*) = nullptr;  // rendezvous hook, set for all link kinds
   void* host_barrier_ctx = nullptr;
   float* local_ybuf[2] = {nullptr, nullptr};     // rank's own VRAM ybuf_ar[0..1]
   float* local_rbuf[2] = {nullptr, nullptr};     // rank's own VRAM rbuf_ar[0..1]
@@ -240,6 +240,33 @@ bool pf_tpep_try_moe_combine_rs_inject_hc_norm(const PfTpEpView& view, int slot,
                                                cudaStream_t s, bool repro_or_exact,
                                                const kern::Dims& d, const float* norm_w, float* normed);
 void pf_tpep_allgather_hyper(const PfTpEpView& view, uint64_t seq0, int r0, int n, float* hyper_base, cudaStream_t s);
+
+// Halved passes: turn/meet hooks, per-device setup, guarded wire reuse, narrow hyper strips
+
+struct PfTpEpHalves {
+  void (*turn)(void*) = nullptr;
+  void* turn_ctx = nullptr;
+  void (*meet)(void*) = nullptr;
+  void* meet_ctx = nullptr;
+};
+
+// Smallest pass length for the halved schedule; zero means VX_PF_HALVES disabled it.
+int pf_tpep_halves_min_rows();
+
+// Builds the extra stream, staging areas and events for one device; false if out of room.
+bool pf_tpep_halves_prepare(int dev, const PfTpEpView& view, int half_rows, int k_cap);
+
+// Copies hooks into per-device state for one card; null clears them.
+void pf_tpep_halves_set(int dev, const PfTpEpHalves* hooks);
+
+// Stalls the main stream on 'seq', the swap about to be written, until the peer drained the rows that
+// sat in that same wire buffer; returns at once when the halved path is off.
+void pf_tpep_halves_wire_free(int dev, uint64_t seq, cudaStream_t s);
+
+// Narrow variant of pf_tpep_allgather_hyper: each card pulls the 16 rows just above its span plus the
+// final 16 rows of the block, synchronising on seq0 and seq0 + 1.
+void pf_tpep_hyper_strips(const PfTpEpView& view, uint64_t seq0, int r0, int n, float* hyper_base,
+                          cudaStream_t s);
 
 // Non-SP NVLink P2P AllReduce + fused HC inject (fallback for tiny n < 16 or term_dead)
 void pf_tpep_allreduce_inject(const PfTpEpView& view, int slot, uint64_t seq, int n,

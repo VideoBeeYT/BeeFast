@@ -4543,8 +4543,206 @@ void pf_tpep_hc_mix_sp_f16(const float* mw_f16, const float* normed_f16, Dims d,
   VX_CK(cudaGetLastError());
 }
 
-void pf_tpep_ag_mixed(const PfTpEpView& view, int slot, uint64_t seq, int n, float* mixed,
+// Per-card state for the two-half swap, keyed by device number.
+struct PfHalvesDev {
+  cudaStream_t cp = nullptr;                       // second queue: copies + barrier
+  cudaEvent_t sent[4] = {nullptr, nullptr, nullptr, nullptr};   // my rows are on the wire
+  cudaEvent_t met[4] = {nullptr, nullptr, nullptr, nullptr};    // both cards at this swap
+  cudaEvent_t here[4] = {nullptr, nullptr, nullptr, nullptr};   // peer rows landed
+  void* yland[4] = {nullptr, nullptr, nullptr, nullptr};        // row landings
+  void* rland[4] = {nullptr, nullptr, nullptr, nullptr};        // expert list landings
+  size_t ycap = 0;
+  size_t rcap = 0;
+  int peer_dev = -1;
+  bool ready = false;
+  bool on = false;
+  PfTpEpHalves hooks = {};
+};
+
+static PfHalvesDev g_pf_halves[64];
+
+static int pf_tpep_device_of(const void* p) {
+  if (p == nullptr) return -1;
+  cudaPointerAttributes at;
+  const cudaError_t e = cudaPointerGetAttributes(&at, p);
+  cudaGetLastError();
+  if (e != cudaSuccess) return -1;
+  if (at.type != cudaMemoryTypeDevice) return -1;
+  return at.device;
+}
+
+// Counts the packed routing buffer: expert indexes and scores occupy 32-slot padded sections,
+// then one scalar per row follows; each slot is four bytes.
+static size_t pf_tpep_lists_bytes(size_t rows, int k_keep) {
+  if (k_keep <= 0) return 0u;
+  const size_t pad = static_cast<size_t>(rows) * static_cast<size_t>(k_keep);
+  const size_t r = (pad + 31u) & ~static_cast<size_t>(31u);
+  return (2u * r + rows) * 4u;
+}
+
+static bool pf_tpep_swap_ahead(PfTpEpView& view, int slot, uint64_t seq, int n, bool gather,
+                               int k_keep, cudaStream_t s) {
+  int dev = -1;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+  PfHalvesDev& st = g_pf_halves[dev];
+  if (!st.on || !st.ready) return false;
+
+  const int idx = static_cast<int>(seq & 3u);
+  const int other = 1 - view.rank;
+  int lo = 0, cnt = 0;
+  pf_tpep_sp_range(gather ? other : view.rank, 2, n, lo, cnt);
+  if (gather) lo = 0;  // peer rows start at row 0 in its wire buffer
+
+  const size_t row_b = static_cast<size_t>(view.H) * 2u;
+  const size_t rows_b = static_cast<size_t>(cnt) * row_b;
+  if (rows_b > st.ycap) fail("prefill tp_ep: halves row landing too small");
+  const size_t lists_b = pf_tpep_lists_bytes(static_cast<size_t>(cnt), k_keep);
+  if (lists_b > st.rcap) fail("prefill tp_ep: halves list landing too small");
+
+  char* ysrc = reinterpret_cast<char*>(view.peer_ybuf[other][slot]) +
+               static_cast<size_t>(lo) * row_b;
+  char* rsrc = reinterpret_cast<char*>(view.peer_rbuf[other][slot]);
+  char* ydst = reinterpret_cast<char*>(st.yland[idx]);
+  char* rdst = reinterpret_cast<char*>(st.rland[idx]);
+
+  // 1) my rows must be visible before the peer reads them
+  VX_CK(cudaEventRecord(st.sent[idx], s));
+  VX_CK(cudaStreamWaitEvent(st.cp, st.sent[idx], 0));
+
+  // 2) Two sync points guard the peer wait: the first gets both sides started, and
+  // the second shows no side is waiting while its partner still needs to load the
+  // kernel, since that load can stall on a busy device and hit the timeout.
+  if (st.hooks.meet) st.hooks.meet(st.hooks.meet_ctx);
+  {
+    ProfScope sc(7, "ar_bar1", st.cp);
+    pf_tpep_barrier_kernel<<<1, 32, 0, st.cp>>>(view, idx, seq);
+    VX_CK(cudaGetLastError());
+  }
+  if (st.hooks.meet) st.hooks.meet(st.hooks.meet_ctx);
+
+  // 3) both cards are past the barrier here
+  VX_CK(cudaEventRecord(st.met[idx], st.cp));
+
+  // 4) the exchange itself
+  {
+    ProfScope sc(32, "swap_copy", st.cp);
+    if (rows_b) {
+      VX_CK(cudaMemcpyPeerAsync(ydst, dev, ysrc, st.peer_dev, rows_b, st.cp));
+    }
+    if (lists_b) {
+      VX_CK(cudaMemcpyPeerAsync(rdst, dev, rsrc, st.peer_dev, lists_b, st.cp));
+    }
+  }
+  VX_CK(cudaEventRecord(st.here[idx], st.cp));
+
+  // 5) hand the other half its turn; it returns later
+  if (st.hooks.turn) st.hooks.turn(st.hooks.turn_ctx);
+
+  // 6) the compute half waits for the landing
+  VX_CK(cudaStreamWaitEvent(s, st.here[idx], 0));
+  pf_tpep_cublas_invalidate_x(dev);
+
+  // 7) aim the slot at the landing, as if the rows had come in place
+  view.peer_ybuf[other][slot] =
+      reinterpret_cast<float*>(ydst - static_cast<size_t>(lo) * row_b);
+  if (lists_b) view.peer_rbuf[other][slot] = reinterpret_cast<float*>(rdst);
+  return true;
+}
+
+int pf_tpep_halves_min_rows() {
+  static const int cached = [] {
+    const char* on = std::getenv("VX_PF_HALVES");
+    if (on != nullptr && *on != '\0' && std::strtol(on, nullptr, 10) == 0) return 0;
+    const char* v = std::getenv("VX_PF_HALVES_MIN_ROWS");
+    long m = (v != nullptr && *v != '\0') ? std::strtol(v, nullptr, 10) : 2048L;
+    if (m < 512L) m = 512L;
+    return static_cast<int>(m);
+  }();
+  return cached;
+}
+
+bool pf_tpep_halves_prepare(int dev, const PfTpEpView& view, int half_rows, int k_cap) {
+  if (dev < 0 || dev >= 64 || view.world != 2 || view.host_mode != 0) return false;
+  PfHalvesDev& st = g_pf_halves[dev];
+
+  const int rows = (half_rows + 1) / 2;
+  const size_t ycap = static_cast<size_t>(rows) * static_cast<size_t>(view.H) * 2u;
+  const size_t rcap = pf_tpep_lists_bytes(static_cast<size_t>(rows), k_cap);
+  const int peer = pf_tpep_device_of(view.peer_ybuf[1 - view.rank][0]);
+  if (peer < 0) return false;
+  if (st.ready && st.ycap >= ycap && st.rcap >= rcap && st.peer_dev == peer) return true;
+
+  auto drop = [&st]() {
+    for (int i = 0; i < 4; ++i) {
+      if (st.sent[i]) { cudaEventDestroy(st.sent[i]); st.sent[i] = nullptr; }
+      if (st.met[i]) { cudaEventDestroy(st.met[i]); st.met[i] = nullptr; }
+      if (st.here[i]) { cudaEventDestroy(st.here[i]); st.here[i] = nullptr; }
+      if (st.yland[i]) { cudaFree(st.yland[i]); st.yland[i] = nullptr; }
+      if (st.rland[i]) { cudaFree(st.rland[i]); st.rland[i] = nullptr; }
+    }
+    if (st.cp) { cudaStreamDestroy(st.cp); st.cp = nullptr; }
+    st.ycap = 0;
+    st.rcap = 0;
+    st.peer_dev = -1;
+    st.hooks = PfTpEpHalves{};
+    st.ready = false;
+    st.on = false;
+  };
+
+  bool ok = false;
+  try {
+    if (st.cp || st.ycap || st.rcap) { VX_CK(cudaDeviceSynchronize()); drop(); }
+    size_t free_b = 0, tot_b = 0;
+    VX_CK(cudaMemGetInfo(&free_b, &tot_b));
+    if (free_b < (128u << 20)) { cudaGetLastError(); return false; }
+    int lo = 0, hi = 0;
+    VX_CK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
+    VX_CK(cudaStreamCreateWithPriority(&st.cp, cudaStreamNonBlocking, hi));
+    for (int i = 0; i < 4; ++i) {
+      VX_CK(cudaEventCreateWithFlags(&st.sent[i], cudaEventDisableTiming));
+      VX_CK(cudaEventCreateWithFlags(&st.met[i], cudaEventDisableTiming));
+      VX_CK(cudaEventCreateWithFlags(&st.here[i], cudaEventDisableTiming));
+      VX_CK(cudaMalloc(&st.yland[i], ycap));
+      if (rcap) VX_CK(cudaMalloc(&st.rland[i], rcap));
+    }
+    st.peer_dev = peer;
+    st.ycap = ycap;
+    st.rcap = rcap;
+    st.ready = true;
+    ok = true;
+  } catch (...) {
+  }
+  if (!ok) {
+    drop();
+    cudaGetLastError();
+    return false;
+  }
+  return true;
+}
+
+void pf_tpep_halves_set(int dev, const PfTpEpHalves* hooks) {
+  if (dev < 0 || dev >= 64) fail("prefill tp_ep: halves bad device number");
+  PfHalvesDev& st = g_pf_halves[dev];
+  if (hooks == nullptr) {
+    st.on = false;
+    return;
+  }
+  if (!st.ready) fail("prefill tp_ep: halves state not prepared");
+  st.hooks = *hooks;
+  st.on = true;
+}
+
+void pf_tpep_halves_wire_free(int dev, uint64_t seq, cudaStream_t s) {
+  if (dev < 0 || dev >= 64) return;
+  PfHalvesDev& st = g_pf_halves[dev];
+  if (!st.on || !st.ready) return;
+  VX_CK(cudaStreamWaitEvent(s, st.met[static_cast<int>((seq - 1u) & 3u)], 0));
+}
+
+void pf_tpep_ag_mixed(const PfTpEpView& peers, int slot, uint64_t seq, int n, float* mixed,
                       bool hilo, cudaStream_t s) {
+  PfTpEpView view = peers;
+  const bool ahead = n > 0 && pf_tpep_swap_ahead(view, slot, seq, n, true, 0, s);
   if (n <= 0) return;
   const int h4 = view.H >> 2;
   const int bdim = (h4 % 160 == 0) ? 160 : 128;
@@ -4714,7 +4912,9 @@ void pf_tpep_ag_mixed(const PfTpEpView& view, int slot, uint64_t seq, int n, flo
     VX_CK(cudaGetLastError());
     return;
   }
-  { ProfScope ps(7, "ar_bar1", s); pf_tpep_barrier_kernel<<<1, 32, 0, s>>>(view, fslot, seq); }
+  if (!ahead) {
+    ProfScope ps(7, "ar_bar1", s); pf_tpep_barrier_kernel<<<1, 32, 0, s>>>(view, fslot, seq);
+  }
   {
     ProfScope ps(36, "sp_ag_mixed", s);
     const int tiles_x = (h4 + bdim - 1) / bdim;
@@ -4725,8 +4925,10 @@ void pf_tpep_ag_mixed(const PfTpEpView& view, int slot, uint64_t seq, int n, flo
   VX_CK(cudaGetLastError());
 }
 
-void pf_tpep_ag_ffn(const PfTpEpView& view, int slot, uint64_t seq, int n, int k_keep, float* mixed,
+void pf_tpep_ag_ffn(const PfTpEpView& peers, int slot, uint64_t seq, int n, int k_keep, float* mixed,
                     int32_t* chosen, float* wts, float* sg, bool hilo, cudaStream_t s) {
+  PfTpEpView view = peers;
+  const bool ahead = n > 0 && pf_tpep_swap_ahead(view, slot, seq, n, true, k_keep, s);
   if (n <= 0) return;
   const int h4 = view.H >> 2;
   const int bdim = (h4 % 160 == 0) ? 160 : 128;
@@ -4893,7 +5095,9 @@ void pf_tpep_ag_ffn(const PfTpEpView& view, int slot, uint64_t seq, int n, int k
     VX_CK(cudaGetLastError());
     return;
   }
-  { ProfScope ps(7, "ar_bar1", s); pf_tpep_barrier_kernel<<<1, 32, 0, s>>>(view, fslot, seq); }
+  if (!ahead) {
+    ProfScope ps(7, "ar_bar1", s); pf_tpep_barrier_kernel<<<1, 32, 0, s>>>(view, fslot, seq);
+  }
   {
     ProfScope ps(36, "sp_ag_mixed", s);
     const int tiles_x = (h4 + bdim - 1) / bdim;
@@ -5010,8 +5214,9 @@ static void pf_tpep_host_dma_rs_inject(const PfTpEpView& view, int slot, int n, 
   VX_CK(cudaGetLastError());
 }
 
-void pf_tpep_rs_inject(const PfTpEpView& view, int slot, uint64_t seq, int n, const float* inj_loc,
+void pf_tpep_rs_inject(const PfTpEpView& peers, int slot, uint64_t seq, int n, const float* inj_loc,
                        float* hy, bool hilo, cudaStream_t s, bool repro_or_exact) {
+  PfTpEpView view = peers;
   if (n <= 0) return;
   int dev = 0;
   if (cudaGetDevice(&dev) == cudaSuccess) pf_tpep_cublas_invalidate_x(dev);
@@ -5022,7 +5227,9 @@ void pf_tpep_rs_inject(const PfTpEpView& view, int slot, uint64_t seq, int n, co
     return;
   }
   const int fslot = static_cast<int>(seq & 3ull);
-  { ProfScope ps(7, "ar_bar1", s); pf_tpep_barrier_kernel<<<1, 32, 0, s>>>(view, fslot, seq); }
+  if (!pf_tpep_swap_ahead(view, slot, seq, n, false, 0, s)) {
+    ProfScope ps(7, "ar_bar1", s); pf_tpep_barrier_kernel<<<1, 32, 0, s>>>(view, fslot, seq);
+  }
   if (n_loc > 0) {
     ProfScope ps(35, "sp_rs_inj", s);
     const int h4 = view.H >> 2;
@@ -5038,10 +5245,11 @@ void pf_tpep_rs_inject(const PfTpEpView& view, int slot, uint64_t seq, int n, co
   VX_CK(cudaGetLastError());
 }
 
-void pf_tpep_moe_combine_rs_inject(const PfTpEpView& view, int slot, uint64_t seq, int n,
+void pf_tpep_moe_combine_rs_inject(const PfTpEpView& peers, int slot, uint64_t seq, int n,
                                    unsigned long long* yfx, const float* sg, const float* shared,
                                    int sh_sharded, const float* inj_loc, float* hy, bool hilo, cudaStream_t s,
                                    bool repro_or_exact) {
+  PfTpEpView view = peers;
   if (n <= 0) return;
   int dev = 0;
   if (cudaGetDevice(&dev) == cudaSuccess) pf_tpep_cublas_invalidate_x(dev);
@@ -5067,7 +5275,9 @@ void pf_tpep_moe_combine_rs_inject(const PfTpEpView& view, int slot, uint64_t se
     return;
   }
   const int fslot = static_cast<int>(seq & 3ull);
-  { ProfScope ps(7, "ar_bar1", s); pf_tpep_barrier_kernel<<<1, 32, 0, s>>>(view, fslot, seq); }
+  if (!pf_tpep_swap_ahead(view, slot, seq, n, false, 0, s)) {
+    ProfScope ps(7, "ar_bar1", s); pf_tpep_barrier_kernel<<<1, 32, 0, s>>>(view, fslot, seq);
+  }
   if (n_loc > 0) {
     ProfScope ps(35, "sp_rs_inj", s);
     if (fp16_w)
@@ -5128,6 +5338,49 @@ void pf_tpep_allgather_hyper(const PfTpEpView& view, uint64_t seq0, int r0, int 
   pf_tpep_barrier_kernel<<<1, 32, 0, s>>>(view, fslot0, seq0);
   pf_tpep_ag_hyper_kernel<<<dim3(static_cast<unsigned>((view.world - 1) * tiles_x), max_n_loc), 256, 0, s>>>(
       view, r0, n, hyper_base);
+  pf_tpep_barrier_kernel<<<1, 32, 0, s>>>(view, fslot1, seq0 + 1ull);
+  VX_CK(cudaGetLastError());
+}
+
+static constexpr int kPfHyperStripRows = 16;
+
+// Moves only needed peer edges: the 16 rows preceding local rows for history lookback, and the
+// trailing 16 rows for carry-over; other peer rows stay put.
+void pf_tpep_hyper_strips(const PfTpEpView& view, uint64_t seq0, int r0, int n,
+                          float* hyper_base, cudaStream_t s) {
+  if (n <= 0 || view.world <= 1) return;
+  int dev = 0;
+  if (cudaGetDevice(&dev) == cudaSuccess) pf_tpep_cublas_invalidate_x(dev);
+  const int fslot0 = static_cast<int>(seq0 & 3ull);
+  const int fslot1 = static_cast<int>((seq0 + 1ull) & 3ull);
+  const int rown = view.HC * view.H;
+  const int rank = view.rank;
+  const size_t rowb = static_cast<size_t>(rown) * sizeof(float);
+  int first = 0, loc = 0;
+  pf_tpep_sp_range(rank, view.world, n, first, loc);
+  pf_tpep_barrier_kernel<<<1, 32, 0, s>>>(view, fslot0, seq0);
+  // Ranks rendezvous here so that the peer has finished every launch it still
+  // needs on its copy engine; nothing of it can then be blocked by a pending
+  // transfer that waits for this card's barrier to close.
+  if (view.host_barrier_fn) view.host_barrier_fn(view.host_barrier_ctx);
+  {
+    ProfScope scope(33, "hyper_strips", s);
+    const int dst_dev = pf_tpep_device_of(hyper_base);
+    if (rank > 0) {
+      const int peer = rank - 1;
+      const size_t off = static_cast<size_t>(r0 + first - kPfHyperStripRows) * rown;
+      VX_CK(cudaMemcpyPeerAsync(hyper_base + off, dst_dev, view.peer_hyper[peer] + off,
+                                pf_tpep_device_of(view.peer_hyper[peer]),
+                                static_cast<size_t>(kPfHyperStripRows) * rowb, s));
+    }
+    if (rank < view.world - 1) {
+      const int peer = view.world - 1;
+      const size_t off = static_cast<size_t>(r0 + n - kPfHyperStripRows) * rown;
+      VX_CK(cudaMemcpyPeerAsync(hyper_base + off, dst_dev, view.peer_hyper[peer] + off,
+                                pf_tpep_device_of(view.peer_hyper[peer]),
+                                static_cast<size_t>(kPfHyperStripRows) * rowb, s));
+    }
+  }
   pf_tpep_barrier_kernel<<<1, 32, 0, s>>>(view, fslot1, seq0 + 1ull);
   VX_CK(cudaGetLastError());
 }
@@ -7609,9 +7862,10 @@ static bool pf_tpep_fused_rs_norm_preconditions(const PfTpEpView& view, int n, b
   return true;
 }
 
-bool pf_tpep_try_rs_inject_hc_norm(const PfTpEpView& view, int slot, uint64_t seq, int n,
+bool pf_tpep_try_rs_inject_hc_norm(const PfTpEpView& peers, int slot, uint64_t seq, int n,
                                    const float* inj_loc, float* hy, bool hilo, cudaStream_t s, bool repro_or_exact,
                                    const Dims& d, const float* norm_w, float* normed) {
+  PfTpEpView view = peers;
   if (!pf_tpep_fused_rs_norm_preconditions(view, n, hilo, repro_or_exact, d, norm_w, normed)) return false;
   int r_lo = 0, n_loc = 0;
   pf_tpep_sp_range(view.rank, view.world, n, r_lo, n_loc);
@@ -7620,7 +7874,9 @@ bool pf_tpep_try_rs_inject_hc_norm(const PfTpEpView& view, int slot, uint64_t se
   (void)cudaGetDevice(&dev);
   pf_tpep_cublas_invalidate_x(dev);
   const int fslot = static_cast<int>(seq & 3ull);
-  { ProfScope ps(7, "ar_bar1", s); pf_tpep_barrier_kernel<<<1, 32, 0, s>>>(view, fslot, seq); }
+  if (!pf_tpep_swap_ahead(view, slot, seq, n, false, 0, s)) {
+    ProfScope ps(7, "ar_bar1", s); pf_tpep_barrier_kernel<<<1, 32, 0, s>>>(view, fslot, seq);
+  }
   {
     ProfScope ps(35, "sp_rs_hc_norm", s);
     pf_tpep_rs_inject_hc_norm_kernel<<<n_loc, 256, 0, s>>>(view, slot, r_lo, n_loc, inj_loc, hy, norm_w, d, normed);
@@ -7631,11 +7887,12 @@ bool pf_tpep_try_rs_inject_hc_norm(const PfTpEpView& view, int slot, uint64_t se
   return true;
 }
 
-bool pf_tpep_try_moe_combine_rs_inject_hc_norm(const PfTpEpView& view, int slot, uint64_t seq, int n,
+bool pf_tpep_try_moe_combine_rs_inject_hc_norm(const PfTpEpView& peers, int slot, uint64_t seq, int n,
                                                unsigned long long* yfx, const float* sg, const float* shared,
                                                int sh_sharded, const float* inj_loc, float* hy, bool hilo,
                                                cudaStream_t s, bool repro_or_exact,
                                                const Dims& d, const float* norm_w, float* normed) {
+  PfTpEpView view = peers;
   if (!pf_tpep_fused_rs_norm_preconditions(view, n, hilo, repro_or_exact, d, norm_w, normed)) return false;
   int r_lo = 0, n_loc = 0;
   pf_tpep_sp_range(view.rank, view.world, n, r_lo, n_loc);
@@ -7653,7 +7910,9 @@ bool pf_tpep_try_moe_combine_rs_inject_hc_norm(const PfTpEpView& view, int slot,
   }
   pf_tpep_cublas_invalidate_x(dev);
   const int fslot = static_cast<int>(seq & 3ull);
-  { ProfScope ps(7, "ar_bar1", s); pf_tpep_barrier_kernel<<<1, 32, 0, s>>>(view, fslot, seq); }
+  if (!pf_tpep_swap_ahead(view, slot, seq, n, false, 0, s)) {
+    ProfScope ps(7, "ar_bar1", s); pf_tpep_barrier_kernel<<<1, 32, 0, s>>>(view, fslot, seq);
+  }
   {
     ProfScope ps(35, "sp_rs_hc_norm", s);
     pf_tpep_rs_inject_hc_norm_kernel<<<n_loc, 256, 0, s>>>(view, slot, r_lo, n_loc, inj_loc, hy, norm_w, d, normed);

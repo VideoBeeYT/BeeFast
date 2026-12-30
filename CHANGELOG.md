@@ -13,6 +13,11 @@ versioning and every release has a matching git tag and GitHub Release; see
   stages, so a host fallback no longer leaves decode several times slower.
 - The Linux BAR1 precheck accepts the `0x` prefix used in sysfs `resource`.
 
+### Added
+
+- Concurrent-agent serving notes, measured 1-4 agent scaling and per-agent
+  context limits in `docs/CONCURRENCY.md` (4-slot, 4x64K f16, `--stage-link host`).
+
 ## 0.3.0 - 2026-12-29
 
 ### Highlights

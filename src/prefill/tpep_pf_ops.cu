@@ -4669,7 +4669,7 @@ bool pf_tpep_halves_prepare(int dev, const PfTpEpView& view, int half_rows, int 
   const size_t ycap = static_cast<size_t>(rows) * static_cast<size_t>(view.H) * 2u;
   const size_t rcap = pf_tpep_lists_bytes(static_cast<size_t>(rows), k_cap);
   const int peer = pf_tpep_device_of(view.peer_ybuf[1 - view.rank][0]);
-  if (peer < 0) return false;
+  if (peer < 0 || peer == dev) return false; // unusable when peer unknown or ranks share one card
   if (st.ready && st.ycap >= ycap && st.rcap >= rcap && st.peer_dev == peer) return true;
 
   auto drop = [&st]() {

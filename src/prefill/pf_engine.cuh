@@ -2350,16 +2350,6 @@ struct Prefiller::Impl {
     const int h = (rows + 1) / 2;
     return ((h + 63) / 64) * 64;
   }
-  // On a split pass the final multiply stores attention into ds while still reading ob2 or att;
-  // all three live in one scratch block, so both inputs must end below ds or passes stay unsplit.
-  bool attn_input_below_ds() const {
-    const size_t rows = static_cast<size_t>(half_rows(S));
-    const size_t ob2_len = rows * static_cast<size_t>(D.v_heads) * static_cast<size_t>(D.vd);
-    const size_t att_len = rows * static_cast<size_t>(D.q_heads) * static_cast<size_t>(D.hd);
-    const float* const ob2_end = ob2 + ob2_len;
-    const float* const att_end = att + att_len;
-    return ob2_end <= ds && att_end <= ds;
-  }
   // Called once per pass on every rank; the verdict has to come out equal on all of them.
   bool pass_in_halves(const std::vector<Piece>& ps, bool far_allowed) {
     Run& R = *run_;
@@ -2381,7 +2371,6 @@ struct Prefiller::Impl {
         dbg == nullptr && dbg_rl == nullptr && !cfg.timing &&
         !pf_repro_or_exact() && !eff_hilo() &&
         pf_tpep_fp16_wire_enabled(false) &&
-        attn_input_below_ds() &&
         pf_tpep_halves_prepare(I.cfg.device, tpep_view, half_rows(S), D.n_used);
     return tpep->agree(mine);
   }
@@ -2944,8 +2933,9 @@ struct Prefiller::Impl {
         ar_seq = ++tpep_seq;
         pf_tpep_halves_wire_free(I.cfg.device, ar_seq, cs);
         ar_slot = static_cast<int>(ar_seq & 1ull);
-        attn_y = attn_wire_fp16 ? ybuf_ar[ar_slot ^ 1] : ybuf_ar[ar_slot];
-        if (half >= 0) attn_y = ds;  // peer can still read either buffer
+        // The prior exchange slot may still be read by a peer GPU; leave it alone.
+        // mixed is free: attention is done reading it, and no peer GPU consumes it.
+        attn_y = attn_wire_fp16 ? mixed : ybuf_ar[ar_slot];
       }
       if (w.kind == model::LayerKind::GDN) {
         const bool gdn_in_native = w_native_or_f32_ok(w.qkv) && w_native_or_f32_ok(w.z) &&

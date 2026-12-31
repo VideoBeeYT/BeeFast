@@ -229,11 +229,16 @@ own workspace of at most 4 MiB on each card.
 
 Prefill on two cards over the direct link reads a pass in two halves that
 take turns. While the rows of one half travel between the cards, the card
-computes the other half. The halves need `--stage-link p2p` and
-`--opt-in pf_hi`, and `beefast bench prefill` sets both by itself. They
-are used when the pass holds one prompt and 2048 to 4096 rows. Every other
-pass runs in one piece, as version 0.3.2 did, and on systems other than
-Linux every pass does. `pass_in_halves` in `src/prefill/pf_engine.cuh`
+computes the other half. The halves need `--stage-link p2p` and `--opt-in
+pf_hi`, and `beefast bench prefill` sets both by itself. They are used when
+the pass holds one prompt and 2048 to 4096 rows. The link option defaults
+to `--stage-link auto`; on cards that permit it, the engine selects
+`--stage-link p2p`, so the two halves still work, but `--opt-in pf_hi`
+remains required. If at least 7 GiB of card memory is free, a pass may
+exceed 4096 rows, and such passes are not handled in two halves;
+`VX_PF_TPEP_CHUNK=4096` limits every pass to a maximum of 4096 rows. Every
+other pass runs in one piece, as version 0.3.2 did, and on systems other
+than Linux every pass does. `pass_in_halves` in `src/prefill/pf_engine.cuh`
 holds the full list of conditions. `VX_PF_HALVES_MIN_ROWS` sets another
 smallest number of rows, never below 512. A pass in halves also has a
 shorter exchange of rows at its start and at its end. The value 0 for

@@ -47,6 +47,21 @@ versioning and every release has a matching git tag and GitHub Release; see
   - The value 0 of `VX_PF_HALVES_AHEAD` switches only this step off;
     the halves stay on.
 
+### Fixed
+
+- **Prefill no longer clobbers rows a peer card may still read, by Sibalabs:**
+  - On the card-to-card link, attention could put its result in a buffer
+    that the peer card was still reading, since no wait protected the read.
+    If the peer was late, the pass logits could become NaN and the output
+    could be lost.
+  - Any one case was enough: a pass larger than 4,096 rows, a pass split by
+    `VX_PF_TPEP_SUB`, a pass using drafter taps, or the final layer of a
+    pass taken in two halves.
+  - The result now goes to attention's own input, which is already spent
+    and read by no other card. This needs no new memory and no extra wait.
+  - When both ranks run on one card, the pass is no longer taken in two
+    halves, since the ranks would share one buffer set.
+
 ### Added
 
 - **Logits of prefill can be written and compared on two cards, by Sibalabs:**

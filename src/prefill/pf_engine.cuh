@@ -2751,7 +2751,9 @@ struct Prefiller::Impl {
       if (tpep && !qsa_kv_only) {
         ar_seq = ++tpep_seq;
         ar_slot = static_cast<int>(ar_seq & 1ull);
-        attn_y = attn_wire_fp16 ? ybuf_ar[ar_slot ^ 1] : ybuf_ar[ar_slot];
+        // The prior exchange slot may still be read by a peer GPU; leave it alone.
+        // mixed is free: attention is done reading it, and no peer GPU consumes it.
+        attn_y = attn_wire_fp16 ? mixed : ybuf_ar[ar_slot];
       }
       if (w.kind == model::LayerKind::GDN) {
         const bool gdn_in_native = w_native_or_f32_ok(w.qkv) && w_native_or_f32_ok(w.z) &&

@@ -12,6 +12,9 @@
 // the logits bit-for-bit; --check-together reads all prompts in one run (packed into the same passes) against
 // each alone; --decode-check N prefills all but the last N tokens and teacher-forces those N through the decode path
 // (Engine::step) to check the state hand-off. --bench measures TTFT (tokens in -> first token out) per prompt.
+// --kl-ref and --logits-out also work with --stages (prompts spread over several cards), and only in TP+EP mode;
+// --bench N sweeps every prompt N times, but only the logits of the last sweep are written and compared.
+// Setting VX_PF_LOGITS_LAST=1 keeps just the last row of each sweep in the output.
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -49,6 +52,7 @@
 #include "platform/platform.h"
 #include "prefill/prefill.h"
 #include "prefill/host_plan.h"
+#include "prefill/pf_kl_ref.h"
 #include "probe/probe.h"
 #include "serve/selection_opts.h"
 
@@ -782,12 +786,50 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
     if (pcfg.stages.size() == 1) {
       c.device = pcfg.stages[0].device;
     } else if (pcfg.stages.size() >= 2) {
-      for (const char* ignored_flag : {"chunk", "sub", "bufs", "attn", "auto-size", "check", "debug-layers"}) {
+      for (const char* ignored_flag : {"chunk", "sub", "bufs", "attn", "auto-size", "check", "debug-layers",
+                                       "kl-dump"}) {
         if (has(o, ignored_flag)) {
           std::fprintf(stderr, "vx-prefill: note: --%s is single-GPU only and ignored with multi-GPU --stages\n",
                        ignored_flag);
         }
       }
+      // Multi-card branch: write every row and compare with references, as on a single card.
+      const std::vector<std::string> refs = has(o, "kl-ref") ? split(get(o, "kl-ref"), ',')
+                                                             : std::vector<std::string>{};
+      const bool keep = has(o, "logits-out") || has(o, "kl-ref");
+      int fails = 0;
+      if (has(o, "kl-ref") && refs.size() != ps.size()) fail("--kl-ref needs one file per prompt");
+      if (has(o, "logits-out")) gpu::pf_host::check_ref_not_logits_out(refs, get(o, "logits-out"), ps.size());
+      // runs once per prompt: writes the rows, then scores them against the reference
+      auto check_logits = [&](size_t i, const std::vector<std::vector<float>>& logits) {
+        if (has(o, "logits-out")) {
+          const std::string out_p = gpu::pf_host::logits_out_path(get(o, "logits-out"), i);
+          std::ofstream f(platform::utf8_path(out_p), std::ios::binary);
+          if (!f) fail("cannot write {}", out_p);
+          for (const auto& r : logits)
+            f.write(reinterpret_cast<const char*>(r.data()), static_cast<std::streamsize>(r.size() * 4));
+          if (!f) fail("write failed for {}", out_p);
+        }
+        if (has(o, "kl-ref")) {
+          const gpu::pf_host::KlRefStats st =
+              gpu::pf_host::kl_ref_compare(refs[i], logits, [](auto, auto, const std::vector<float>&) {});
+          std::vector<double> kls = st.kls;
+          std::sort(kls.begin(), kls.end());
+          const double p99 = kls.empty() ? 0 : kls[std::min(kls.size() - 1, static_cast<size_t>(0.99 * kls.size()))];
+          const bool ok = st.ok();
+          fails += !ok;
+          std::string tail;
+          if (st.first_dis != SIZE_MAX)
+            tail = std::format(" (first disagreement at position {})", st.first_dis);
+          if (!st.complete())
+            tail += std::format(" (ref bytes {} of {} expected)", static_cast<unsigned long long>(st.ref_bytes),
+                                static_cast<unsigned long long>(st.want_bytes));
+          std::printf("%s kl-ref %s vs prefill of %s: %zu positions, KL mean %.3g p99 %.3g max %.3g, "
+                      "argmax agree %zu/%zu%s\n",
+                      ok ? "ok  " : "FAIL", refs[i].c_str(), ps[i].name.c_str(), st.n, st.n ? st.sum / st.n : 0.0,
+                      p99, st.mx, st.agree, st.n, tail.c_str());
+        }
+      };
       const double tl_m = now();
       multi::MultiEngine me(mf, mb, pcfg);
       const char* link_str = (me.is_tp_ep() || me.is_hybrid())
@@ -810,6 +852,13 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
       }
       const int rep = has(o, "bench") ? parse_strict_int(get(o, "bench", "2"), "--bench") : 1;
       if (rep < 1) fail("--bench {}: expected >= 1", rep);
+      if (keep && !me.is_tp_ep()) {
+        fail("--logits-out and --kl-ref need the tp+ep mode, this engine runs {}",
+             multi::parallel_mode_name(me.config().mode));
+      }
+      // plain run: ask the engine for the logits of the last row only
+      const char* env_last = std::getenv("VX_PF_LOGITS_LAST");
+      const bool last_only = env_last && std::atoi(env_last) != 0;
       for (size_t i = 0; i < ps.size(); ++i) {
         for (int k = 0; k < rep; ++k) {
           const int rq = me.open_request();
@@ -817,10 +866,13 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
           gpu::PfRequest r;
           r.req = rq;
           r.tokens = ps[i].ids;
+          r.all_logits = keep && !last_only;
           int32_t next_tok = -1;
           gpu::PfTimes t{};
+          std::vector<gpu::PfRequest> done;
           if (me.is_tp_ep()) {
-            t = gpu::pf_run_tpep_stages(st_ptrs, {r}, me.tp_ep_host_link(), &next_tok);
+            t = gpu::pf_run_tpep_stages(st_ptrs, {r}, me.tp_ep_host_link(), &next_tok,
+                                        keep ? &done : nullptr);
           } else if (me.is_hybrid()) {
             t = gpu::pf_run_hybrid_stages(st_ptrs, hgroups, {r}, &next_tok);
           } else {
@@ -831,12 +883,13 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
           std::printf("  next token %d (%s %zu stages, %s)\n", next_tok,
                       multi::parallel_mode_name(me.config().mode), me.n_stages(), link_str);
           std::fflush(stdout);
+          if (keep && k + 1 == rep) check_logits(i, done.back().logits);
         }
       }
       me.close();
-      std::printf("prefill: 0 failure(s)\n");
+      std::printf("prefill: %d failure(s)\n", fails);
       std::fflush(stdout);
-      return 0;
+      return fails == 0 ? 0 : 2;
     }
   }
   reserve_prefill(c, ws);

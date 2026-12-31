@@ -521,9 +521,9 @@ void run_hch_prefill_tpep(const std::vector<gpu::Engine::Impl*>& stages, std::ve
     v.local_timeout = ek->tpep_timeout;
     v.term_logits = host_link ? hs.term_logits : term_ex->logits;
     v.term_logits_flag = term_ex->tpep_lflag;
+    v.host_barrier_fn = host_barrier_cb;
+    v.host_barrier_ctx = &coord;
     if (host_link) {
-      v.host_barrier_fn = host_barrier_cb;
-      v.host_barrier_ctx = &coord;
       v.local_ybuf[0] = ek->ybuf_ar[0];
       v.local_ybuf[1] = ek->ybuf_ar[1];
       v.local_rbuf[0] = ek->rbuf_ar[0];
@@ -849,9 +849,9 @@ void run_hch_prefill_hybrid(const std::vector<gpu::Engine::Impl*>& stages,
         v.local_timeout = ek->tpep_timeout;
         v.term_logits = is_term_g ? (grp.host_link ? hs->term_logits : term_ex->logits) : nullptr;
         v.term_logits_flag = is_term_g ? term_ex->tpep_lflag : nullptr;
+        v.host_barrier_fn = host_barrier_cb;
+        v.host_barrier_ctx = &coord;
         if (grp.host_link) {
-          v.host_barrier_fn = host_barrier_cb;
-          v.host_barrier_ctx = &coord;
           v.local_ybuf[0] = ek->ybuf_ar[0];
           v.local_ybuf[1] = ek->ybuf_ar[1];
           v.local_rbuf[0] = ek->rbuf_ar[0];
@@ -969,7 +969,8 @@ namespace vx::gpu {
 PfTimes pf_run_tpep_stages(const std::vector<Engine*>& stages,
                            const std::vector<PfRequest>& base_reqs,
                            bool host_link,
-                           int32_t* next_out) {
+                           int32_t* next_out,
+                           std::vector<PfRequest>* done_out) {
   const size_t n = stages.size();
   if (n < 2) fail("pf_run_tpep_stages: need >= 2 stages, got {}", n);
   std::vector<Engine::Impl*> impls;
@@ -995,6 +996,8 @@ PfTimes pf_run_tpep_stages(const std::vector<Engine*>& stages,
   if (const char* ec = std::getenv("VX_PF_TPEP_CHUNK"); ec && std::atoi(ec) > 0) ch = std::min(ch, std::atoi(ec));
   out.passes = ch > 0 ? static_cast<int>((toks + static_cast<size_t>(ch) - 1) / static_cast<size_t>(ch)) : 1;
   if (next_out && !per_reqs.back().empty()) *next_out = per_reqs.back().back().next;
+  // report the results the final card built, logits included
+  if (done_out) *done_out = std::move(per_reqs.back());
   return out;
 }
 

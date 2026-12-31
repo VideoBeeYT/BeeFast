@@ -220,6 +220,52 @@ Do not enable CUDA graphs on this fork's multi-GPU path unless you have
 verified them for your exact build. `VX_PF_DEBUG_MOE=1` exists as a temporary
 diagnostic for the cuBLAS MoE path and is not needed for normal runs.
 
+Prefill can spread the cuBLAS products of the experts over several CUDA
+streams at once; `VX_PF_FITQ_GEMM_STREAMS` holds that count as a whole
+number from 1 to 4. The default is 4, so no export is needed for normal
+runs; the value 1 runs them one after the other on one stream, as
+version 0.3.2 did. Every extra stream has its own cuBLAS handle and its
+own workspace of at most 4 MiB on each card.
+
+Prefill on two cards over the direct link reads a pass in two halves that
+take turns. While the rows of one half travel between the cards, the card
+computes the other half. The halves need `--stage-link p2p` and `--opt-in
+pf_hi`, and `beefast bench prefill` sets both by itself. They are used when
+the pass holds one prompt and 2048 to 4096 rows. The link option defaults
+to `--stage-link auto`; on cards that permit it, the engine selects
+`--stage-link p2p`, so the two halves still work, but `--opt-in pf_hi`
+remains required. If at least 7 GiB of card memory is free, a pass may
+exceed 4096 rows, and such passes are not handled in two halves;
+`VX_PF_TPEP_CHUNK=4096` limits every pass to a maximum of 4096 rows. Every
+other pass runs in one piece, as version 0.3.2 did, and on systems other
+than Linux every pass does. `pass_in_halves` in `src/prefill/pf_engine.cuh`
+holds the full list of conditions. `VX_PF_HALVES_MIN_ROWS` sets another
+smallest number of rows, never below 512. A pass in halves also has a
+shorter exchange of rows at its start and at its end. The value 0 for
+`VX_PF_HALVES` switches the halves and the shorter exchange off. The log
+gets one line on the transfers of every run, and it says how many passes
+were halved. No export is needed for normal runs.
+
+`vx-prefill prefill` with `--logits-out NAME` writes the logits of every
+row, one file for each prompt; the first file is `NAME.0.f32`. With
+`--kl-ref FILE` it compares them with such a file. Both options now also
+work on two cards (TP-EP). The comparison prints `FAIL` when the number of
+rows differs or when the mean KL is above `0.001`. On two cards
+`VX_PF_LOGITS_LAST=1` keeps only the last row of a prompt, so both files
+of a comparison need the same setting.
+
+A pass that is read in halves can unpack the expert weights of the
+coming layer ahead of time. It runs on a second CUDA stream, while
+the card computes on. The step needs no memory of its own. It uses
+the two buffers of the products while they are idle. It is used only
+when the separate buffer for the down weights exists, which the engine
+makes when about 3 GiB of card memory beyond its size are free.
+Before the weights are used, the addresses of the experts are compared.
+If anything differs, they are unpacked at the usual moment. The value 0
+for `VX_PF_HALVES_AHEAD` switches this step off and leaves the halves
+on. With `VX_PF_HALVES` at 0 it is off too. No export is needed for
+normal runs.
+
 ## Serving
 
 The supported easy path is the installed CLI:

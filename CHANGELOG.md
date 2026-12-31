@@ -4,6 +4,72 @@ All notable changes to BeeFast are documented here. Versions use semantic
 versioning and every release has a matching git tag and GitHub Release; see
 [docs/VERSIONS.md](docs/VERSIONS.md) for the progress table.
 
+## Unreleased
+
+### Changed
+
+- **Faster prefill, ported by Sibalabs:**
+  - The cuBLAS products of an expert layer now run on up to four CUDA
+    streams at once, no longer one after the other on one stream.
+  - The method is by wjsghk7664, from VoltaXceed v0.4.5 (MIT License,
+    see NOTICE.md); the v1.1.0 base of BeeFast does not have it.
+  - Measurement: 4,096-token prompt, median of warm runs 3 to 7, two
+    series: 6,555.0 and 6,547.7 tok/s, before 6,037.5 and 6,033.7 tok/s.
+    Rig: 2x Tesla V100-PCIE-16GB, 250 W cap on each card. The next token
+    is unchanged (23683). It takes 38 MiB more memory on each card.
+  - `VX_PF_FITQ_GEMM_STREAMS=1` switches it off; the default is 4.
+- **Faster prefill read in two halves, by Sibalabs:**
+  - On two cards with `--stage-link p2p` and `--opt-in pf_hi`, a pass
+    holding one prompt and 2,048 to 4,096 rows is read in two halves
+    that take turns; while the rows of one half travel between the
+    cards, the card computes the other half.
+  - At the start of such a pass 16 rows travel, no longer the whole
+    lane state of 67 MB each way; at its end too, when only the last
+    row is wanted.
+  - Measured on a 4,096-token prompt, median of warm runs 2 to 4, two
+    series: 7,710.9 and 7,703.6 tok/s, with the four streams alone 6,541.8 and
+    6,528.0 tok/s. Rig: 2x Tesla V100-PCIE-16GB, 250 W cap on each card.
+    The next token is unchanged.
+  - `VX_PF_HALVES=0` switches both off; `VX_PF_HALVES_MIN_ROWS` sets
+    another smallest number of rows, never below 512. On systems other
+    than Linux every pass is read in one piece.
+- **Faster prefill because expert weights are unpacked ahead, by Sibalabs:**
+  - In a pass read in halves, the card unpacks the weights of the
+    experts of the coming layer on a second CUDA stream while it
+    computes on, so the products find them ready.
+  - It needs no memory of its own; it happens only when the separate
+    buffer for the down weights exists, else the weights are unpacked
+    at the usual moment.
+  - For a 4,096-token prompt, median of warm runs 2 to 4, two series:
+    8,212.8 and 8,228.7 tok/s, with the halves alone 7,710.9 and 7,703.6 tok/s.
+    Rig: 2x Tesla V100-PCIE-16GB, 250 W cap on each card. The next
+    token is unchanged.
+  - The value 0 of `VX_PF_HALVES_AHEAD` switches only this step off;
+    the halves stay on.
+
+### Fixed
+
+- **Prefill no longer clobbers rows a peer card may still read, by Sibalabs:**
+  - On the card-to-card link, attention could put its result in a buffer
+    that the peer card was still reading, since no wait protected the read.
+    If the peer was late, the pass logits could become NaN and the output
+    could be lost.
+  - Any one case was enough: a pass larger than 4,096 rows, a pass split by
+    `VX_PF_TPEP_SUB`, a pass using drafter taps, or the final layer of a
+    pass taken in two halves.
+  - The result now goes to attention's own input, which is already spent
+    and read by no other card. This needs no new memory and no extra wait.
+  - When both ranks run on one card, the pass is no longer taken in two
+    halves, since the ranks would share one buffer set.
+
+### Added
+
+- **Logits of prefill can be written and compared on two cards, by Sibalabs:**
+  - `--logits-out` and `--kl-ref` of `vx-prefill prefill` now also
+    work on two cards (TP-EP); until now they worked on one card only.
+  - With `VX_PF_LOGITS_LAST=1` on two cards, only the last row
+    of a prompt is written.
+
 ## 0.3.2 - 2026-12-30
 
 ### Highlights

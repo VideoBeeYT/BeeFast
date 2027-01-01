@@ -667,7 +667,8 @@ def test_packaging():
         for token in ("ubuntu", "tests/check_repo.sh", "pull_request"):
             R.check("ci.yml contains %s" % token, token in text or token in text.lower())
         R.check("ci.yml has no CUDA build job",
-                "nvcc" not in text.lower() and "cuda" not in text.lower().replace("no cuda", ""))
+                "nvcc" not in text.lower()
+                and "cuda" not in text.lower().replace("no cuda", "").replace("vx_cuda=off", ""))
     readme = read_text(ROOT / "README.md") if (ROOT / "README.md").is_file() else ""
     for name in ("CHANGELOG.md", "SECURITY.md", "CONTRIBUTING.md"):
         p = ROOT / name

@@ -1,7 +1,7 @@
 <div align="center">
-<a href="https://github.com/VideoBeeYT/BeeFast/releases/tag/v0.3.2"><img src="assets/beefast-banner.svg" alt="BeeFast - Qwen4-35B-A3B inference for Tesla V100 / V100S (sm_70)" width="100%"></a>
+<a href="https://github.com/VideoBeeYT/BeeFast/releases/tag/v0.4.0"><img src="assets/beefast-banner.svg" alt="BeeFast - Qwen4-35B-A3B inference for Tesla V100 / V100S (sm_70)" width="100%"></a>
 <br><br>
-<a href="https://github.com/VideoBeeYT/BeeFast/releases/tag/v0.3.2"><img src="assets/badges/version.svg" alt="Version v0.3.2"></a>
+<a href="https://github.com/VideoBeeYT/BeeFast/releases/tag/v0.4.0"><img src="assets/badges/version.svg" alt="Version v0.4.0"></a>
 <a href="#supported-gpus-and-safety"><img src="assets/badges/arch.svg" alt="Arch: V100 / V100S sm_70"></a>
 <a href="#-current-headline-results"><img src="assets/badges/scope.svg" alt="Scope: Qwen4-35B-A3B"></a>
 <a href="#license-and-credits"><img src="assets/badges/upstream.svg" alt="Upstream: VoltaXceed v1.1.0"></a>
@@ -17,7 +17,7 @@
 <img src="assets/beefast-results.png" alt="BeeFast results on 2x Tesla V100-16GB" width="92%">
 </div>
 
-**Current version: [v0.3.2](https://github.com/VideoBeeYT/BeeFast/releases/tag/v0.3.2)** · [version history and progress](docs/VERSIONS.md) · [Releases](https://github.com/VideoBeeYT/BeeFast/releases)
+**Current version: [v0.4.0](https://github.com/VideoBeeYT/BeeFast/releases/tag/v0.4.0)** · [version history and progress](docs/VERSIONS.md) · [Releases](https://github.com/VideoBeeYT/BeeFast/releases)
 
 **Status: under active development.** These are current numbers from one
 2x V100-PCIE-16GB test rig, not guarantees. The **6,000 tok/s prefill milestone

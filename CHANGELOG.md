@@ -4,9 +4,22 @@ All notable changes to BeeFast are documented here. Versions use semantic
 versioning and every release has a matching git tag and GitHub Release; see
 [docs/VERSIONS.md](docs/VERSIONS.md) for the progress table.
 
-## Unreleased
+## 0.4.0 - 2027-01-01
+
+### Contributors
+
+- **PRs #2-#7 by rezzabmaster (Sibalabs):** faster TP-EP P2P prefill, prefill buffer-race fix, repeatable steady drafting (`VX_STEADY_DRAFT=1`), fast reading + fast writing in one server (direct link + bulk push on PCIe), `VX_PAGED_SPLITK_FUSED` default fix, and optional `VX_TP_PUSH_SPLIT`.
+- **Four-stream cuBLAS expert prefill method by wjsghk7664**, ported from VoltaXceed v0.4.5 (MIT License; see NOTICE.md).
 
 ### Changed
+
+- **Fast reading and fast writing in one server (PR #5, rezzabmaster/Sibalabs):**
+  - Direct P2P TP-EP link now uses bulk push on PCIe (LL8 small-packet path only where cards report native atomics, e.g. NVLink), giving fast prefill and fast decode in the same server.
+  - `beefast serve` passes `--stage-link auto`; the engine tests the direct link before building stages and logs `[vx] tp_ep link: ...`. Existing `VX_TP_P2P_SKIP_PRECHECK` is preserved.
+  - Measured with 4 slots + `pf_hi`: read 16,000 tokens 910 -> 3,796 tok/s; 1 writer 239.1 -> 235.9 tok/s; 2 writers 178.2 -> 181.7; 4 writers 189.1 -> 192.5; cached-prompt first token 30.4 -> 24.7 ms.
+- **Repeatable speculative answers at T=0 (PR #4, rezzabmaster/Sibalabs):**
+  - New opt-in `VX_STEADY_DRAFT=1` (off by default) takes draft length from the fixed cost table instead of running timing estimates, removing run-to-run variation at temperature 0.
+  - Measured: all 16 repeated prompts word-for-word identical across four starts with it on; ~5.5% lower median speed with built-in table (single prompts 14% slower to 3% faster), none in median with card-calibrated table.
 
 - **Faster prefill, ported by Sibalabs:**
   - The cuBLAS products of an expert layer now run on up to four CUDA
@@ -49,6 +62,7 @@ versioning and every release has a matching git tag and GitHub Release; see
 
 ### Fixed
 
+- **`VX_PAGED_SPLITK_FUSED` now defaults off when unset (PR #6, rezzabmaster/Sibalabs):** both readers use a shared helper matching the settings list; each card logs the actual plan (`two jobs` vs `fused, N parts`); documented in `docs/CLI_AND_ENV.md` with a test.
 - **Prefill no longer clobbers rows a peer card may still read, by Sibalabs:**
   - On the card-to-card link, attention could put its result in a buffer
     that the peer card was still reading, since no wait protected the read.
@@ -64,6 +78,7 @@ versioning and every release has a matching git tag and GitHub Release; see
 
 ### Added
 
+- **Optional `VX_TP_PUSH_SPLIT=1` (PR #7, rezzabmaster/Sibalabs):** off by default; splits direct-link row transfer + add into two GPU jobs for a small gain when bulk push is active.
 - **Logits of prefill can be written and compared on two cards, by Sibalabs:**
   - `--logits-out` and `--kl-ref` of `vx-prefill prefill` now also
     work on two cards (TP-EP); until now they worked on one card only.

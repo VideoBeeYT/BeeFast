@@ -53,6 +53,6 @@
   <g transform="translate(1044,28)">
     <rect width="112" height="32" rx="16" fill="#121A23" stroke="#FFC83D" stroke-opacity="0.6"/>
     <circle cx="17" cy="16" r="4.5" fill="#FFC83D"/>
-    <text x="30" y="20.5" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" font-weight="800" fill="#FFE08A">v0.3.2</text>
+    <text x="30" y="20.5" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="12" font-weight="800" fill="#FFE08A">v0.4.0</text>
   </g>
 </svg>

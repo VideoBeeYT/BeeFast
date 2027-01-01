@@ -11,6 +11,7 @@ measured results below. The machine-readable current version is [VERSION](../VER
 | [v0.3.0](https://github.com/VideoBeeYT/BeeFast/releases/tag/v0.3.0) | 2026-12-29 | **6,055 tok/s (0.676 s)** | 403.8 / 422.1 tok/s | 256K verified | **6,000 tok/s prefill milestone broken:** P1 direct FP16 attention output + P3 RS+inject+HC norm fusion (P2 fallback VTQ fusion not active on cuBLAS hot path); P4-P6 rejected as slower; version tracking + milestone art |
 | [v0.3.1](https://github.com/VideoBeeYT/BeeFast/releases/tag/v0.3.1) | 2026-12-30 | 6,055 tok/s (0.676 s) | 403.8 / 422.1 tok/s | 256K verified | PR #1 by nlitend1: fix slow serve decode on TP-EP host-link fallback (serve passes `--stage-link host`, early P2P precondition, Linux BAR1 `0x` parse; reporter serve code 65.6 -> ~510 tok/s); concurrent-agent 1-4 scaling + context limits in `docs/CONCURRENCY.md` |
 | [v0.3.2](https://github.com/VideoBeeYT/BeeFast/releases/tag/v0.3.2) | 2026-12-30 | 6,055 tok/s (0.676 s) | 403.8 / 422.1 tok/s | 256K verified | Multi-agent concurrency benchmark in README + docs/CONCURRENCY.md: 4-agent combined decode 487.3 tok/s (best code) / 292.1 tok/s (worst agent prose), per-agent context table (4x64K f16 / 4x128K i8), partial f16 context/prefill sweep; q4 experimental only |
+| [v0.4.0](https://github.com/VideoBeeYT/BeeFast/releases/tag/v0.4.0) | 2027-01-01 | **8,148 tok/s at 200 W / 8,213 at 250 W** (PR #2 P2P prefill benchmark; 4K) | 403.8 / 422.1 tok/s (server 1-writer direct-link PR #5: ~236-328 tok/s in 4-slot test) | 256K verified | PRs #2-#7 by rezzabmaster/Sibalabs: faster TP-EP P2P prefill (+24-36%, four streams/halves/ahead), P2P prefill race fix, `VX_STEADY_DRAFT=1` repeatable T=0, direct-link bulk push + `serve --stage-link auto` (read 16k 910->3,796 tok/s), `VX_PAGED_SPLITK_FUSED` default fix, optional `VX_TP_PUSH_SPLIT`; `--logits-out`/`--kl-ref` two-card support |
 | Next (planned) | TBD | target 6,500 tok/s | target 500 tok/s | target 1M streaming | Remaining prefill gap ~46 ms; decode verify fusion, drafter retrain (dflash2 on 2x RTX PRO 6000 in progress), 1M int8 streaming, GPU cohere vision, load-time and easy-update improvements |
 
 ## Reading the numbers
@@ -21,7 +22,7 @@ measured results below. The machine-readable current version is [VERSION](../VER
 - Prefill = 4,096-token prompt, warm steady runs; Decode = 256-token code
   prompt, greedy T=0, strict `--no-relax`, DFlash2-B16 drafter, PLE keeper
   resident.
-- `v0.1.0`/`v0.2.0`/`v0.3.0`/`v0.3.1`/`v0.3.2` releases are historical snapshots; the roadmap
+- `v0.1.0`/`v0.2.0`/`v0.3.0`/`v0.3.1`/`v0.3.2`/`v0.4.0` releases are historical snapshots; the roadmap
   row is a goal, not a measured claim.
 - Version labels are also used in the source `VERSION` file and printed by
   `beefast --version` / `beefast version`.

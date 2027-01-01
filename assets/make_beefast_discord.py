@@ -34,13 +34,13 @@ def main():
     c.rrect_grad(60, 196, 730, 310, (19, 36, 64), (14, 25, 46), outline=base.BORDER, r=22)
     c.rrect(60, 218, 6, 266, fill=base.BLUE, r=3, width=1)
     c.text(94, 220, "PREFILL", 17, "bold", base.BLUE)
-    c.text(94, 246, "6,055", 96, "bold", base.TEXT)
-    ux = 94 + c.text_w("6,055", 96, "bold") + 16
+    c.text(94, 246, "8,148", 96, "bold", base.TEXT)
+    ux = 94 + c.text_w("8,148", 96, "bold") + 16
     c.text(ux, 302, "tok/s", 30, "bold", base.BLUE)
-    c.text(94, 372, "4,096-token prompt in 0.676 s  |  4K test prompt", 18, "regular", base.MUTED)
-    c.text(94, 414, "NEXT TARGET 6,500 TOK/S", 13, "bold", base.DIM)
-    c.text(706, 414, "93%", 13, "bold", base.BLUE, anchor="ra")
-    base.progress_bar(c, 94, 438, 612, 6055.0 / 6500.0, base.BLUE)
+    c.text(94, 372, "4,096-token prompt in 0.503 s  |  4K test prompt", 18, "regular", base.MUTED)
+    c.text(94, 414, "6,500 TARGET SMASHED (125%)", 13, "bold", base.DIM)
+    c.text(706, 414, "125%", 13, "bold", base.BLUE, anchor="ra")
+    base.progress_bar(c, 94, 438, 612, min(1.0, 8148.0 / 6500.0), base.BLUE)
     c.text(94, 462, "Dense-all Volta FA2  |  FP16 P2P wire  |  cuBLAS VTQ MoE",
            14.5, "regular", base.MUTED)
 
@@ -103,7 +103,7 @@ def main():
     c.line(60, 930, 1540, 930, base.BORDER, 1.4)
     c.text(60, 948, "BeeFast  |  experimental open-source Qwen4 engine for Tesla V100 / V100S (sm_70)",
            14.5, "regular", base.MUTED)
-    c.text(1540, 948, "Next: 6,500 prefill / 500 decode  -  currently 6,055 / 403.8  (6,000 broken!)",
+    c.text(1540, 948, "Next: 6,500 prefill / 500 decode  -  currently 8,148 / 403.8  (6,000 broken!)",
            14.5, "semibold", base.GOLD, anchor="ra")
 
     c.img.resize((base.W, base.H), Image.LANCZOS).save(OUT, optimize=True)

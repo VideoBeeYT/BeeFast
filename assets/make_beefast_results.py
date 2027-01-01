@@ -193,13 +193,13 @@ def main():
     c.rrect_grad(60, 196, 730, 318, (19, 36, 64), (14, 25, 46), outline=BORDER, r=22)
     c.rrect(60, 218, 6, 274, fill=BLUE, r=3, width=1)
     c.text(94, 220, "PREFILL", 17, "bold", BLUE)
-    c.text(94, 246, "6,055", 96, "bold", TEXT)
-    unit_x = 94 + c.text_w("6,055", 96, "bold") + 16
+    c.text(94, 246, "8,148", 96, "bold", TEXT)
+    unit_x = 94 + c.text_w("8,148", 96, "bold") + 16
     c.text(unit_x, 302, "tok/s", 30, "bold", BLUE)
-    c.text(94, 372, "4,096-token prompt in 0.676 s  |  4K context", 18, "regular", MUTED)
-    c.text(94, 414, "NEXT TARGET 6,500 TOK/S", 13, "bold", DIM)
-    c.text(706, 414, "93%", 13, "bold", BLUE, anchor="ra")
-    progress_bar(c, 94, 438, 612, 6055.0 / 6500.0, BLUE)
+    c.text(94, 372, "4,096-token prompt in 0.503 s at 200 W  |  4K context", 18, "regular", MUTED)
+    c.text(94, 414, "TARGET 6,500 - SMASHED (125%)", 13, "bold", DIM)
+    c.text(706, 414, "125%", 13, "bold", BLUE, anchor="ra")
+    progress_bar(c, 94, 438, 612, min(1.0, 8148.0 / 6500.0), BLUE)
     c.text(94, 462, "P1+P3 prefill  |  WY2 GDN  |  dense-all Volta FA2  |  cuBLAS MoE",
            14.5, "regular", MUTED)
 

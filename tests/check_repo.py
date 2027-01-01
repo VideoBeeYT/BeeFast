@@ -552,7 +552,7 @@ def test_results_consistency():
                 "v100s" in text.lower() and "untested" in text.lower())
         R.check("%s has GPU0 +200 / GPU1 +200 offsets" % label,
                 "gpu0 +200" in text.lower() and "gpu1 +200" in text.lower())
-    for token in ("6,055", "0.676", "403.8", "422.1", "9.68", "121 ms", "+200", "6,000", "6,500", "500"):
+    for token in ("8,148", "0.503", "403.8", "422.1", "9.68", "121 ms", "+200", "6,000", "6,500", "500"):
         R.check("image generator has results token %r" % token, token in gen)
     R.check("image generator labels targets as targets",
             "target 6,500" in gen.lower() and "target 500" in gen.lower())

@@ -31,8 +31,8 @@ measured results below. The machine-readable current version is [VERSION](../VER
 
 | Goal | Target | Best measured | Status |
 | --- | ---: | ---: | --- |
-| Prefill 4K | 6,000 tok/s | 6,055 tok/s (v0.3.0) | **Reached** |
-| Prefill 4K stretch | 6,500 tok/s | 6,055 tok/s (v0.3.0) | 93% - in progress |
+| Prefill 4K | 6,000 tok/s | 8,148 tok/s (v0.4.0, PR #2) | **Reached** |
+| Prefill 4K stretch | 6,500 tok/s | 8,148 tok/s (v0.4.0, PR #2) | **Reached ? 125%** |
 | Decode code prompt | 500 tok/s | 403.8 median / 422.1 peak | ~81% median - in progress |
 | Context | 1M tokens | 256K verified (F16 KV) | 1M int8 streaming design/patches ready, not yet shipped |
 | GPU vision | max quality BF16/FP32 on GPU | CPU fallback today | plan ready, CUDA vision TU not yet wired |

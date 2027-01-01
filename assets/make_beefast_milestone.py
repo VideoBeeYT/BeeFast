@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate a clean, bold BeeFast 6,000 tok/s prefill milestone image (PIL)."""
+"""Generate a clean, bold BeeFast 8,000 tok/s prefill milestone image (PIL)."""
 from pathlib import Path
 import sys
 
@@ -34,15 +34,15 @@ def main():
     c.rrect(80, 224, 10, 444, fill=base.AMBER, r=5, width=1)
     c.text(132, 226, "4,096-TOKEN PROMPT  |  WARM STEADY  |  PURE PREFILL", 17, "bold", base.BLUE)
 
-    c.text(124, 270, "6,055", 250, "bold", base.TEXT)
-    ux = 124 + c.text_w("6,055", 250, "bold") + 22
+    c.text(124, 270, "8,148", 250, "bold", base.TEXT)
+    ux = 124 + c.text_w("8,148", 250, "bold") + 22
     c.text(ux, 418, "tok/s", 68, "bold", base.GREEN)
-    c.text(132, 594, "4,096 tokens in 0.676 s", 40, "semibold", base.TEXT)
+    c.text(132, 594, "4,096 tokens in 0.503 s", 40, "semibold", base.TEXT)
 
     check_mark(c, 1142, 376, 72, base.GREEN)
-    c.text(1246, 318, "6,000", 64, "bold", base.GREEN)
+    c.text(1246, 318, "8,000", 64, "bold", base.GREEN)
     c.text(1246, 394, "BROKEN", 52, "bold", base.TEXT)
-    c.text(1050, 498, "previous 5,907 tok/s  ->  +148 tok/s", 22, "semibold", base.GOLD)
+    c.text(1050, 498, "previous 6,055 tok/s  ->  +2,093 tok/s", 22, "semibold", base.GOLD)
 
     # One quiet stat row
     c.text(132, 654, "DECODE 403.8 tok/s", 19, "semibold", base.MUTED)

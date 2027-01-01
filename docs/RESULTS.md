@@ -8,10 +8,15 @@ with cards, host, drivers, cooling, ambient, model revisions and flags.
 
 | Metric | Result | Target | Status |
 | --- | ---: | ---: | --- |
-| Prefill, 4,096-token prompt (warm steady) | **6,055 tok/s** in 0.676 s | 6,500 tok/s (stretch) | **6,000 milestone reached**; 93% of 6,500 stretch target |
+| Prefill, 4,096-token prompt (warm steady) | **8,148 tok/s** in 0.503 s at 200 W (8,213 at 250 W) | 6,500 tok/s (stretch) | **6,500 target smashed ? 125%** (PR #2, v0.4.0) |
 | Decode, code prompt, 256 tokens, greedy T=0 | **403.8 tok/s median / 422.1 tok/s peak** | 500 tok/s | 81% median / 84% peak, **not reached** |
 | Speculation efficiency | E[tau] 9.68 (765 tokens / 79 windows) | - | mean accepted window length |
 | Decode TTFT | 121 ms | - | first token after prompt prefill |
+
+**v0.4.0 community results (PR #2 / PR #5; not re-run on this reference rig yet):**
+- P2P fast prefill (PR #2): **8,148 tok/s at 200 W**, **8,213 tok/s at 250 W** on a 4,096-token prompt (+24?36% across 2K?46K; previous v0.3.0: 6,055 tok/s in 0.676 s). Method: four CUDA expert streams, two-half reads, unpack-ahead.
+- One-server direct-link bulk push (PR #5): 4-slot test reading 16,000 tokens **4.2? faster (910 ? 3,796 tok/s)**; writers ~236?328 tok/s depending setup; cached first token 30.4 ? 24.7 ms.
+- Repeatable T=0 drafting (PR #4): `VX_STEADY_DRAFT=1` gives identical repeated answers (16/16 across 4 starts) at ~5.5% median cost (opt-in).
 
 The original **6,000 tok/s prefill milestone is reached** (6,055 tok/s in
 0.676 s). The next stretch targets - 6,500 tok/s prefill, 500 tok/s decode and

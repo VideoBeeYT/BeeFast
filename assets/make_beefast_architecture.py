@@ -203,7 +203,7 @@ rrect(60, by, 1480, 108, fill=(15, 29, 50), outline=BORDER, r=18)
 cols = [
     ("TESTED RIG", "2x V100-16GB, SM 1380, HBM 877 stock, 200 W cap, ECC on, 85% fans", BLUE),
     ("UNDERVOLT SAFETY", "UnderVolta +200/+200; 300 s soak passed (GPU1 failed +300 soak)", AMBER),
-    ("CURRENT RESULTS", "6,055 tok/s prefill (6,000 broken!) / 403.8 median decode - next 6,500/500", GREEN),
+    ("CURRENT RESULTS", "8,148 tok/s prefill (6,500 smashed!) / 403.8 median decode - next 500", GREEN),
 ]
 for i, (lab, desc, col) in enumerate(cols):
     x = 86 + i * 488

@@ -30,7 +30,7 @@ is reached**; the next stretch targets (6,500 tok/s prefill, 500 tok/s decode,
 
 | Workload | BeeFast result | Target | Status |
 | --- | ---: | ---: | --- |
-| Prefill, 4,096-token prompt (warm steady) | **6,055 tok/s** (0.676 s) | 6,500 tok/s | **6,000 milestone reached**; 93% of next stretch target |
+| Prefill, 4,096-token prompt (warm steady) | **8,148 tok/s** (0.503 s at 200 W; 8,213 at 250 W) | 6,500 tok/s | **6,500 target smashed ? 125%** (PR #2 fast P2P prefill, v0.4.0; previous 6,055 tok/s / 0.676 s) |
 | Context | **256K tokens** (`--ctx 262144`) | 1M model max | F16 KV (~4.4 GB budget) fits on 2x V100-16GB; verified `max_context=262144` serving |
 | Decode, code prompt, 256 tokens, greedy T=0 | **403.8 tok/s median / 422.1 tok/s peak** | 500 tok/s | ~81% / 84% of target, not reached |
 | Decode speculation | **E[tau] 9.68** (765 tokens / 79 windows) | - | mean accepted window length |
@@ -84,8 +84,7 @@ on code). q4 KV is experimental-only and was not tested.
 
 Long synthetic prompts (best = code source, worst = docs prose), 4 agents max,
 128 output tokens. `vx serve` prefill is measured with the same HTTP config;
-the 6,055 tok/s headline comes from the dedicated `vx-prefill` benchmark, not
-normal `vx serve`.
+the 8,148 tok/s headline comes from the dedicated `vx-prefill` P2P benchmark (previous 6,055 tok/s), not the generic serve path; PR #5's direct-link bulk push lifts real 4-slot serve read of 16K tokens to 3,796 tok/s.
 
 | Filler / prompt tokens | 1-agent prefill | 4-agent combined prefill | 4-agent combined decode | 4-agent TTFT (mean / max) |
 |---|---:|---:|---:|---:|

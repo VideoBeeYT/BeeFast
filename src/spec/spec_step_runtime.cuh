@@ -1588,6 +1588,9 @@
         dr.draft_pinned = pols[i].draft_pinned || !sc.adaptive_draft_k;
         dr.relaxed_now = (cfgs[i] != nullptr && cfgs[i]->relaxed()) &&
                          (!cfgs[i]->relax_domain || pols[i].relax_r > 0.f);
+        dr.draw_ok = ds_drawn_row0 >= 0 && N == 1 && !has_gram && !dr.relaxed_now &&
+                     cfgs[i] != nullptr && !cfgs[i]->greedy() && ds_supported(*cfgs[i]) &&
+                     decs[i] != nullptr && decs[i]->philox_seed(&dr.draw_seed);
         if (has_gram) any_grammar = true;
         dreqs.push_back(dr);
         dmap.push_back(i);
@@ -1644,6 +1647,14 @@
             auto& sq = rq(rs[i]);
             std::vector<int32_t> chain = btoks[k];
             std::vector<float> qvals = bq[k];
+            dflash2::DrawnDraft drawn_draft;
+            int drawn = 0;
+            // Words cut off after the draw may have been looked at, so such a chain keeps the old path.
+            if (dreqs[k].draw_ok && dflash2::take_drawn(dflash2_sess, sq.pos, drawn_draft) &&
+                chain.size() >= static_cast<size_t>(drawn_draft.n) &&
+                std::equal(drawn_draft.words, drawn_draft.words + drawn_draft.n, chain.begin())) {
+              drawn = drawn_draft.n;
+            }
             if (dreqs[k].has_grammar && cfgs[i] && cfgs[i]->grammar && sts[i]) {
               static const std::vector<int32_t> kEmptyTopi;
               static const bool gram_jump_on = [] {
@@ -1790,7 +1801,17 @@
               t.nodes.push_back(std::move(nd));
               t.inclusion.push_back(node_idx);
             }
-            if (N == 1 && k == 0 && !d2_branches.empty() && !chain.empty()) {
+            // Node v sits before word v, so it carries the odds its child was drawn from.
+            for (int v = 0; v < drawn; ++v) {
+              const draw::Place& pl = drawn_draft.odds[v];
+              Dist od;
+              od.tok.assign(pl.ids, pl.ids + pl.n);
+              od.p.assign(static_cast<size_t>(pl.n), 0.0);
+              for (int j = 0; j < pl.n; ++j) od.p[static_cast<size_t>(j)] = pl.e[j] / pl.S;
+              t.nodes[v].kind = ProposalMode::Sampled;
+              t.nodes[v].qref = t.arena.store(od, 0);
+            }
+            if (N == 1 && k == 0 && !d2_branches.empty() && !chain.empty() && drawn == 0) {
               const size_t chain_len = chain.size();
               for (const auto& br : d2_branches) {
                 if (static_cast<int>(t.nodes.size()) >= max_win_total) break;
@@ -3834,6 +3855,9 @@
     std::vector<int32_t> hpt, hpc;
     std::vector<ds::WNode> nodes;
     std::vector<int32_t> cand;
+    std::vector<ds::RowDist> own_dist;
+    std::vector<int32_t> own_ids;
+    std::vector<double> own_e;
     std::vector<ds::WalkJob> wj;
     for (size_t di = 0; di < dev.size(); ++di) {
       const size_t it = dev[di];
@@ -3870,8 +3894,33 @@
           w.sampled = nv.kind == ProposalMode::Sampled ? 1 : 0;
           w.qrow = -1;
           if (w.sampled && !nv.order.empty()) {
-            if (v >= qslot.size() || qslot[v] < 0) fail("spec: sampled node {} of request {} has no device q' (draft with the device sampler)", v, vi.req);
-            w.qrow = qslot[v];
+            // The tree already holds the drawn odds, so they come first; an older row of qslot may still sit there.
+            if (ds_drawn_row0 >= 0 && nv.qref.support > 0 &&
+                static_cast<size_t>(nv.qref.support) <= static_cast<size_t>(draw::kWords)) {
+              const size_t r = own_dist.size();
+              if (r == static_cast<size_t>(kDsDrawnRows)) {
+                fail_resource(vi.req, "spec: request {} has all {} drawn rows taken", vi.req,
+                              static_cast<int>(kDsDrawnRows));
+              }
+              const Dist od = t.arena.load(nv.qref);
+              ds::RowDist rd;
+              rd.mode = ds::kList;
+              rd.n = static_cast<int32_t>(od.tok.size());
+              double sum = 0.0;
+              for (const double pj : od.p) sum += pj;
+              rd.S = sum;
+              own_dist.push_back(rd);
+              own_ids.resize(own_ids.size() + static_cast<size_t>(draw::kWords), 0);
+              own_e.resize(own_e.size() + static_cast<size_t>(draw::kWords), 0.0);
+              for (size_t j = 0; j < od.tok.size(); ++j) {
+                own_ids[r * static_cast<size_t>(draw::kWords) + j] = od.tok[j];
+                own_e[r * static_cast<size_t>(draw::kWords) + j] = od.p[j];
+              }
+              w.qrow = static_cast<int32_t>(ds_drawn_row0) + static_cast<int32_t>(r);
+            } else {
+              if (v >= qslot.size() || qslot[v] < 0) fail("spec: sampled node {} of request {} has no device q' (draft with the device sampler)", v, vi.req);
+              w.qrow = qslot[v];
+            }
           }
           if (nv.order.size() > static_cast<size_t>(ds::kMaxCand))
             fail_resource(vi.req, "spec: {} candidates at a node (device walk holds {})", nv.order.size(), ds::kMaxCand);
@@ -3903,6 +3952,21 @@
     if (!hm.empty()) VX_CK(cudaMemcpyAsync(ds_masks, hm.data(), sizeof(uint32_t) * hm.size(), cudaMemcpyHostToDevice, st));
     VX_CK(cudaMemcpyAsync(ds_nodes, nodes.data(), sizeof(ds::WNode) * nodes.size(), cudaMemcpyHostToDevice, st));
     if (!cand.empty()) VX_CK(cudaMemcpyAsync(ds_cand, cand.data(), sizeof(int32_t) * cand.size(), cudaMemcpyHostToDevice, st));
+    // The drawn odds ride along row by row, ids and shares side by side.
+    if (!own_dist.empty()) {
+      const size_t rows = own_dist.size();
+      VX_CK(cudaMemcpyAsync(ds_qdist + ds_drawn_row0, own_dist.data(), sizeof(ds::RowDist) * rows,
+                            cudaMemcpyHostToDevice, st));
+      for (size_t r = 0; r < rows; ++r) {
+        const size_t n = static_cast<size_t>(own_dist[r].n);
+        VX_CK(cudaMemcpyAsync(ds_qids + static_cast<size_t>(ds_drawn_row0 + r) * ds::kMaxList,
+                              own_ids.data() + r * static_cast<size_t>(draw::kWords),
+                              sizeof(int32_t) * n, cudaMemcpyHostToDevice, st));
+        VX_CK(cudaMemcpyAsync(ds_qe + static_cast<size_t>(ds_drawn_row0 + r) * ds::kMaxList,
+                              own_e.data() + r * static_cast<size_t>(draw::kWords),
+                              sizeof(double) * n, cudaMemcpyHostToDevice, st));
+      }
+    }
     VX_CK(cudaMemcpyAsync(ds_wjobs, wj.data(), sizeof(ds::WalkJob) * wj.size(), cudaMemcpyHostToDevice, st));
     bool tp_topk_done = false;
     if (!jobs.empty() && main_logits_deferred) {
@@ -3956,6 +4020,62 @@
       for (int k = 0; k < o.n_accept; ++k) w.path.push_back(last_rows[static_cast<size_t>(o.path[k])].node);
       w.bonus = o.bonus;
       w.relaxed = h_vout[di].relaxed;
+    }
+    if (odds::on()) {
+      size_t rows = 0;
+      for (size_t it : dev) {
+        auto& nd = items[it].tree->nodes;
+        for (size_t v = 0; v < nd.size(); ++v) {
+          int r = last_row_of[it][v];
+          if (r >= 0 && (size_t)r + 1 > rows) rows = (size_t)r + 1;
+        }
+      }
+      if (rows > 0) {
+        std::vector<ds::RowDist> d_rowdist(rows);
+        std::vector<int32_t> d_ids(rows * odds::kKeep);
+        std::vector<double> d_ent(rows * odds::kKeep);
+        VX_CK(cudaMemcpy(d_rowdist.data(), ds_tdist, rows * sizeof(ds::RowDist), cudaMemcpyDeviceToHost));
+        VX_CK(cudaMemcpy2D(d_ids.data(), odds::kKeep * sizeof(int32_t), ds_tids,
+                           ds::kMaxList * sizeof(int32_t), odds::kKeep * sizeof(int32_t), rows, cudaMemcpyDeviceToHost));
+        VX_CK(cudaMemcpy2D(d_ent.data(), odds::kKeep * sizeof(double), ds_te,
+                           ds::kMaxList * sizeof(double), odds::kKeep * sizeof(double), rows, cudaMemcpyDeviceToHost));
+        for (size_t it : dev) {
+          if (!vo.walk[it].done) continue;
+          auto& tree = items[it].tree;
+          std::vector<odds::CheckRow> crows;
+          crows.reserve(tree->nodes.size());
+          for (size_t v = 0; v < tree->nodes.size(); ++v) {
+            auto& nd = tree->nodes[v];
+            odds::CheckRow r{};
+            r.token = nd.token; r.parent = nd.parent; r.depth = nd.depth;
+            int row = last_row_of[it][v];
+            if (nd.pruned || row < 0 || h_pruned[row] != 0) {
+              r.mode = -2;
+              r.n = 0;
+            } else {
+              auto& rd = d_rowdist[row];
+              r.mode = rd.mode;
+              if (rd.mode == ds::kPoint) {
+                r.n = 1; r.ids[0] = rd.tok; r.p[0] = 1.0f;
+              } else if (rd.mode == ds::kList) {
+                r.n = rd.n;
+                int m = rd.n < odds::kKeep ? rd.n : odds::kKeep;
+                for (int i = 0; i < m; ++i) {
+                  r.ids[i] = d_ids[row * odds::kKeep + i];
+                  r.p[i] = (float)(d_ent[row * odds::kKeep + i] / rd.S);
+                }
+              } else {
+                r.n = rd.n;
+              }
+            }
+            crows.push_back(r);
+          }
+          odds::CheckHead h{odds::kCheckMagic, items[it].req, tree->root_pos,
+                            (int)crows.size(), (int)vo.walk[it].path.size(),
+                            vo.walk[it].bonus, vo.walk[it].flags};
+          odds::put(odds::pack_check(h, crows));
+        }
+      }
     }
   }
   // verify_relaxed (spec/tree.cpp) for unshaped greedy relax requests without their logits rows. A row's

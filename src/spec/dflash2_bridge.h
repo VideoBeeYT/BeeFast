@@ -4,6 +4,7 @@
 // so `src/gpu/engine.cu` needs to compile only once while DFlash2 kernels iterate in ~5s.
 // Zero allocations, zero kernels, and zero overhead when VX_DFLASH2_MODEL and VX_DFLASH2_TAP_DIR are unset.
 
+#include "spec/draft_draw.h"
 #include <array>
 #include <cstdint>
 #include <string>
@@ -142,7 +143,13 @@ struct DraftReq {
   bool has_grammar = false;
   bool relaxed_now = false;
   bool draft_pinned = false;
+  bool draw_ok = false;
+  uint64_t draw_seed = 0;
 };
+
+// Kept so the verifier can match words against the odds.
+struct DrawnDraft { int n = 0; int root_pos = -1; int32_t words[15] = {}; draw::Place odds[15] = {}; };
+bool take_drawn(Session* s, int root_pos, DrawnDraft& out);
 
 // Propose draft chain for one request (tokens AFTER root_token, length 0..burst_max_draft).
 // Returns true if DFlash2 handled this draft call, false to fall back to MTP/root-only.

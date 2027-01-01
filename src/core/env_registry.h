@@ -94,6 +94,8 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_DFLASH2_TAP_MODE", "auto", "dmtp", "Override 5-layer tap extraction mode (attn_mix|mixed|1 vs hc4_mean|hc4|0)."},
     {"VX_DFLASH2_TAP_LAYERS", "auto", "dmtp", "Override 5 strictly ascending 0-based target body tap layer indices."},
     {"VX_DFLASH2_ZFULL", "0", "dmtp", "Opt-in exact partition logsumexp normalization in DFlash2/DMTP top-k."},
+    {"VX_DFLASH2_ODDS", "0", "dmtp", "Set to a path: for each drafter draft and each checking model the scores of the drafter and the odds of the big model are appended to that file, for measurements; unset or empty: off."},
+    {"VX_DFLASH2_DRAW", "0", "dmtp", "Set to a number above 0: for a sampling chat without grammar and a drafter without its own thread, one word is drawn per drafter position from the 16 best drafter words with the odds sharpened by that number, and checking keeps the odds of the big model; unset, empty, 0, negative or not a number: off."},
     {"VX_DFLASH2_TREE", "0", "dmtp", "Opt-in Free-Slot Top-2 sibling branching for standalone DFlash2 verify buckets (0=off, 1=all, 2=strict)."},
     {"VX_DFLASH2_SOLO_LOOKAHEAD", "0", "dmtp", "Opt-in async speculative lookahead draft for solo DFlash2 (0 disables, 1 enables)."},
     {"VX_DFLASH2_AUX_ALT", "0", "dmtp", "Opt-in top-2 alternate candidate token preservation on auxiliary DFlash2 stream (0 disables, 1 enables)."},

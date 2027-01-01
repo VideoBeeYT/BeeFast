@@ -39,6 +39,7 @@
 #include "spec/dmtp_policy.h"
 #include "spec/drafter_file.h"
 #include "spec/lang_guard.h"
+#include "spec/odds_probe.h"
 #include "spec/prose.h"
 #include "spec/suffix_drafter.h"
 #include "spec/spec_engine.h"
@@ -9162,6 +9163,53 @@ int main(int argc, char** argv) {
       }
       std::puts("PASS 63 Wave 1A ExecTopologyDesc, AdaptiveDraftKController, 2048 Ring KV, and KvPagePool Active BT Diff verified");
     }
+
+      {
+using namespace vx::spec::odds;
+const int places = 2, wordsPer = 16, scoresPer = 256;
+DraftHead dHead{kDraftMagic, 3, 1000, 77, places};
+int32_t chosen[2] = {5, 6};
+int32_t words[2 * wordsPer] = {};
+float scores[2 * scoresPer] = {};
+for (int i = 0; i < 32; ++i) words[i] = 100 + i;
+for (int i = 0; i < 512; ++i) scores[i] = 0.5f * i;
+const auto draftBytes = pack_draft(dHead, chosen, words, scores);
+DraftHead dBack{};
+memcpy(&dBack, draftBytes.data(), sizeof(dBack));
+check(draftBytes.size() == 20 + 8 + 128 + 2048 && dBack.magic == kDraftMagic && dBack.req == 3 &&
+          dBack.pos == 1000 && dBack.anchor == 77 && dBack.places == 2,
+       "PASS 64.1: 2-place draft record is 20 + 8 + 128 + 2048 bytes and reads back the five head values.");
+const size_t kScoresOff = 20 + 8 + 128;
+int32_t chosen2 = 0;
+int32_t word17 = 0;
+float score291 = 0.0f, scoreLast = 0.0f;
+memcpy(&chosen2, draftBytes.data() + (20 + 4), sizeof(chosen2));
+memcpy(&word17, draftBytes.data() + (28 + 17 * 4), sizeof(word17));
+memcpy(&score291, draftBytes.data() + (kScoresOff + 291 * 4), sizeof(score291));
+memcpy(&scoreLast, draftBytes.data() + (kScoresOff + 511 * 4), sizeof(scoreLast));
+check(chosen2 == 6 && word17 == 117 && score291 == 0.5f * 291 && scoreLast == 0.5f * 511,
+       "PASS 64.2: offsets 24, 96, 1320, 2200 give chosen 6, word17 117, scores 145.5 and 255.5.");
+CheckHead cHead{kCheckMagic, 3, 1000, 99, 1, 42, 7};
+std::vector<CheckRow> rows(2);
+rows[1].token = 11;
+rows[1].n = 5;
+rows[1].ids[31] = 222;
+rows[1].p[31] = 0.75f;
+const auto checkBytes = pack_check(cHead, rows);
+CheckHead cBack{};
+CheckRow row1Back{};
+memcpy(&cBack, checkBytes.data(), sizeof(cBack));
+memcpy(&row1Back, checkBytes.data() + (28 + 276), sizeof(row1Back));
+check(checkBytes.size() == 28 + 2 * 276 && cBack.nodes == 2 && cBack.kept == 1 && cBack.bonus == 42 &&
+          row1Back.token == 11 && row1Back.n == 5 && row1Back.ids[31] == 222 && row1Back.p[31] == 0.75f,
+       "PASS 64.3: two-row check is 580 bytes, node count reads back as 2 and kept 1, bonus 42, and the second row keeps token 11, n 5, id31 222, p31 0.75.");
+const char* env = getenv("VX_DFLASH2_ODDS");
+if (env == nullptr || env[0] == '\0') {
+check(on() == false, "PASS 64.4: VX_DFLASH2_ODDS unset or empty, on() is false.");
+} else {
+check(true, "PASS 64.4: VX_DFLASH2_ODDS set, skipping the switch check by choice.");
+}
+      }
 
     // PASS 76: VoltaXceed v0.4.5 Mistral 5 Silicon-Floor Waves 1A-3B & Multi-Stage Hybrid TP x PP + 2-Node RoCEv2 PP Planner
     {

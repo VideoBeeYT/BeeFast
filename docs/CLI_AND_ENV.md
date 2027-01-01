@@ -269,6 +269,8 @@ Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret
 | **`VX_DFLASH2_S4_PREFILL`** | `1` | S4 prefill tap capture (`L5/15/25/35/45` Flash-Next; `L20/24/28/32/36` Qwen4). |
 | **`VX_DFLASH2_TAP_MODE`** / **`VX_DFLASH2_TAP_LAYERS`** | `auto` / `auto` | Tap extraction mode and explicit tap-layer overrides. |
 | **`VX_DFLASH2_ZFULL`** | `0` | Opt-in full partition logsumexp normalization. |
+| **`VX_DFLASH2_ODDS`** | `0` | Opt-in odds capture to a path: for each drafter draft and each checking model, the serialized drafter scores and the model odds are appended to the named file for measurements; unset or empty means off. |
+| **`VX_DFLASH2_DRAW`** | `0` | Opt-in drawing during speculation: with a number above 0, a sampling chat that has no grammar and a drafter without its own thread draws one word at each drafter position from the 16 best drafter candidates with the odds sharpened by that number, so the checking model keeps its own odds; unset, empty, 0, negative or not a number means off. |
 | **`VX_DFLASH2_TREE`** | `0` | Opt-in standalone DFlash2 Free-Slot Top-2 sibling branching (`0`=off, `1`=all, `2`=strict). |
 | **`VX_DFLASH2_SOLO_LOOKAHEAD`** / **`VX_DFLASH2_AUX_ALT`** | `0` / `0` | Async solo lookahead drafting and auxiliary top-2 alternate preservation. |
 | **`VX_DFLASH2_OFFLOAD_ADAPT`** | *(unset)* | Offload-aware `DmtpBucketEwma` scaling (unset=auto `<0.85` cov; `0`=off, `1`=force). |

@@ -6114,6 +6114,36 @@ __global__ void d2_candidate_select_kernel(const float* __restrict__ unary,     
   }
 }
 
+__global__ void d2_pair_scores_kernel(const float* __restrict__ unary, const int32_t* __restrict__ cands, const float* __restrict__ hs, const __half* __restrict__ pred_cb, const __half* __restrict__ succ_cb, int32_t anchor, int rank, int vocab, float* __restrict__ out, const D2DraftCtrl* __restrict__ ctrl = nullptr)
+{
+  int place = blockIdx.x;
+  int row = threadIdx.x / kTopK;
+  int column = threadIdx.x % kTopK;
+  int pred;
+  if (place == 0) {
+    // graph replay cannot pass a fresh anchor, so take it from the device control block when given
+    int head = (ctrl != nullptr) ? ctrl->anchor : anchor;
+    pred = (row == 0) ? head : -1;
+  } else {
+    pred = cands[(place - 1) * kTopK + row];
+  }
+  int cid = cands[place * kTopK + column];
+  float unary_val = unary[place * kTopK + column];
+  float score = -INFINITY;
+  if (pred >= 0 && pred < vocab && cid >= 0 && cid < vocab && isfinite(unary_val)) {
+    const float* hs_row = hs + static_cast<int64_t>(place) * rank;
+    const __half* pred_row = pred_cb + static_cast<int64_t>(pred) * rank;
+    const __half* succ_row = succ_cb + static_cast<int64_t>(cid) * rank;
+    float acc = 0.f;
+    for (int r = 0; r < rank; ++r) {
+      float s_ph = __half2float(pred_row[r]) * hs_row[r];
+      acc = fmaf(s_ph, __half2float(succ_row[r]), acc);
+    }
+    score = unary_val + acc;
+  }
+  out[place * 256 + threadIdx.x] = score;
+}
+
 // Multi-slot Parallel CandidateSelector: grid = n_batch (1 CTA/req), block = 512 (16 warps = 1 warp/candidate).
 __global__ void d2_candidate_select_batch_kernel(const float* __restrict__ unary_all,   // [n_batch * M_per, 16]
                                                  const int32_t* __restrict__ cands_all, // [n_batch * M_per, 16]
@@ -6431,6 +6461,7 @@ class DFlash2Engine {
   float*  d_top_v = nullptr;
   int32_t* d_top_i = nullptr;
   float*  d_hs_f32 = nullptr;
+  float* d_pair = nullptr;  // scores for every word before, only made when asked for
   float*  d_splitk_buf = nullptr;
   size_t  splitk_buf_cap = 0;
   int32_t* d_out_toks = nullptr;
@@ -6529,6 +6560,7 @@ class DFlash2Engine {
     fdev(d_attn_f16); fdev(d_o_f32); fdev(d_gu_f16); fdev(d_act_f16); fdev(d_down_f32);
     fdev(d_logits); fdev(d_part_v); fdev(d_part_i); fdev(d_part_lse); fdev(d_row_mass);
     fdev(d_top_v); fdev(d_top_i); fdev(d_hs_f32); fdev(d_splitk_buf);
+    fdev(d_pair);
     splitk_buf_cap = 0;
     fdev(d_out_toks); fdev(d_out_probs);
     if (h_ctrl) { cudaFreeHost(h_ctrl); h_ctrl = nullptr; }
@@ -6541,6 +6573,8 @@ class DFlash2Engine {
     pos_ring_used = 0;
     if (h_out_toks) { cudaFreeHost(h_out_toks); h_out_toks = nullptr; }
     if (h_out_probs) { cudaFreeHost(h_out_probs); h_out_probs = nullptr; }
+    if (h_pair_words) { cudaFreeHost(h_pair_words); h_pair_words = nullptr; }
+    if (h_pair_scores) { cudaFreeHost(h_pair_scores); h_pair_scores = nullptr; }
     cublas.unload();
     resolved_vocab_file.clear();
     if (prev >= 0) cudaSetDevice(prev);
@@ -8324,7 +8358,41 @@ class DFlash2Engine {
           do_zfull ? d_row_mass : nullptr);
       D2_CK(cudaMemcpyAsync(h_out_toks, d_out_toks, static_cast<size_t>(16 + M) * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
       D2_CK(cudaMemcpyAsync(h_out_probs, d_out_probs, static_cast<size_t>(16 + M) * sizeof(float), cudaMemcpyDeviceToHost, st));
+      // fold the extra scoring work into the very same capture, only when somebody asked for it
+      if (pair_in_graph) queue_pairs(M);
     }
+  }
+
+  bool pair_in_graph = false;
+  int32_t* h_pair_words = nullptr;
+  float* h_pair_scores = nullptr;
+
+  bool keep_pairs()
+  {
+    // nothing useful without a real draft span and the five sources the kernel reads
+    if (max_block < 2) return false;
+    if (d_top_v == nullptr || d_top_i == nullptr || d_hs_f32 == nullptr || d_pred_cb == nullptr || d_succ_cb == nullptr) return false;
+    D2_CK(cudaSetDevice(dev));
+    if (d_pair == nullptr) {
+      D2_CK(cudaMalloc(&d_pair, static_cast<size_t>(max_block - 1) * 256 * sizeof(float)));
+    }
+    if (h_pair_words == nullptr) {
+      D2_CK(cudaMallocHost(&h_pair_words, static_cast<size_t>(max_block - 1) * kTopK * sizeof(int32_t)));
+    }
+    if (h_pair_scores == nullptr) {
+      D2_CK(cudaMallocHost(&h_pair_scores, static_cast<size_t>(max_block - 1) * 256 * sizeof(float)));
+    }
+    pair_in_graph = true;
+    return true;
+  }
+
+  void queue_pairs(int places)
+  {
+    // capture-safe: anchor comes from d_ctrl, and no sync may be issued while recording
+    d2_pair_scores_kernel<<<places, 256, 0, st>>>(
+        d_top_v, d_top_i, d_hs_f32, d_pred_cb, d_succ_cb, 0, kSelRank, kVocab, d_pair, d_ctrl);
+    D2_CK(cudaMemcpyAsync(h_pair_words, d_top_i, static_cast<size_t>(places) * kTopK * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+    D2_CK(cudaMemcpyAsync(h_pair_scores, d_pair, static_cast<size_t>(places) * 256 * sizeof(float), cudaMemcpyDeviceToHost, st));
   }
 
   // Eagerly pre-capture per-K draft graphs (graph_exec) for B in {4, (5), 8, 16}
@@ -8409,6 +8477,21 @@ class DFlash2Engine {
     } else {
       D2_CK(cudaGraphLaunch(graph_exec[B], st));
     }
+  }
+
+  bool read_pair_scores(int places, int32_t anchor, int32_t* words, float* scores)
+  {
+    if (places < 1 || places > max_block - 1) return false;
+    if (d_top_v == nullptr || d_top_i == nullptr || d_hs_f32 == nullptr || d_pred_cb == nullptr || d_succ_cb == nullptr) return false;
+    D2_CK(cudaSetDevice(dev));
+    if (d_pair == nullptr) {
+      D2_CK(cudaMalloc(&d_pair, static_cast<size_t>(max_block - 1) * 256 * sizeof(float)));
+    }
+    d2_pair_scores_kernel<<<places, 256, 0, st>>>(d_top_v, d_top_i, d_hs_f32, d_pred_cb, d_succ_cb, anchor, kSelRank, kVocab, d_pair);
+    D2_CK(cudaMemcpyAsync(words, d_top_i, static_cast<size_t>(places) * kTopK * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+    D2_CK(cudaMemcpyAsync(scores, d_pair, static_cast<size_t>(places) * 256 * sizeof(float), cudaMemcpyDeviceToHost, st));
+    D2_CK(cudaStreamSynchronize(st));
+    return true;
   }
 
   void draft_block(int32_t anchor_token, int start_pos, int block_size,

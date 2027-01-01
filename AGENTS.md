@@ -157,12 +157,12 @@ beefast bench all
 
 or separately `beefast bench prefill` / `beefast bench decode`. Benchmarks use
 the tuned 4,096-token prefill prompt and 256-token code decode prompt. Current
-headline on the reference rig: **6,055 tok/s prefill** (0.676 s warm 4K; the
-6,000 tok/s milestone is reached) and
+headline on the reference rig: **8,148 tok/s prefill** (0.503 s warm 4K at
+200 W; 8,213 at 250 W, v0.4.0 PR #2) and
 **403.8 tok/s median / 422.1 tok/s peak decode** (E[tau] 9.68, TTFT 121 ms);
-targets are not yet reached. Do not present these as guaranteed numbers on
-another machine. Decode headline benefits from the PLE keeper being resident;
-run `beefast keeper status` first.
+the 500 tok/s decode and 1M context targets are not yet reached. Do not present
+these as guaranteed numbers on another machine. Decode headline benefits from
+the PLE keeper being resident; run `beefast keeper status` first.
 
 ### 8. Wrap up
 

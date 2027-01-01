@@ -27,7 +27,8 @@ export VX_PF_DENSE_ALL=1 VX_PF_MOE_ZEROSYNC=0 VX_PF_FA2_DENSE=1 VX_PF_FA2_SPARSE
 Notes:
 - `beefast serve` passes `--stage-link auto`: the direct link when
   the IOMMU, BAR1 and store checks pass, else the host link;
-  `[vx] tp_ep link:` in the log names it. `--stage-link host` forces
+  `[vx] tp_ep link:` in the log names it and says how the rows go:
+  in bulk, in 8-byte or in 16-byte packets. `--stage-link host` forces
   the host. `VX_TP_P2P_SKIP_PRECHECK=1` skips only the IOMMU and BAR1
   check; the tables below were measured with host.
 - `--slots N` sizes per-slot KV/state; `--max-active N` caps active requests;

@@ -238,6 +238,29 @@ bool is_device_fault_error(const std::exception_ptr& ep) noexcept {
   }
 }
 
+// Can each pair among two or more cards use atomics on a peer's memory, direct or via a switch?
+bool all_pairs_native_atomics(const std::vector<int>& devs) {
+  if (devs.size() < 2) return false;
+  for (size_t a = 0; a < devs.size(); ++a) {
+    for (size_t b = 0; b < devs.size(); ++b) {
+      if (a == b) continue;
+      int can_access = 0, native_atomic = 0;
+      if (devs[a] == devs[b] || cudaDeviceCanAccessPeer(&can_access, devs[a], devs[b]) != cudaSuccess ||
+          can_access == 0) {
+        (void)cudaGetLastError();
+        return false;
+      }
+      if (cudaDeviceGetP2PAttribute(&native_atomic, cudaDevP2PAttrNativeAtomicSupported, devs[a], devs[b]) !=
+              cudaSuccess ||
+          native_atomic == 0) {
+        (void)cudaGetLastError();
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& mb, const PipelineConfig& c) : cfg_(c) {
@@ -587,6 +610,7 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
             }
         }
         bool tp_nvlink = false;
+        bool tp_native = false;
         if (!tp_host) {
           std::vector<int> grp_devs;
           grp_devs.reserve(grp.stage_end - grp.stage_begin);
@@ -604,14 +628,18 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
             }
             if (!tp_host && !probe_pcie_peer_stores(grp_devs, nullptr, nullptr)) tp_host = true;
           }
-          if (!tp_host) tp_nvlink = probe::all_pairs_nvlink(grp_devs);
+          if (!tp_host) {
+            tp_nvlink = probe::all_pairs_nvlink(grp_devs);
+            tp_native = all_pairs_native_atomics(grp_devs);
+          }
         }
         const bool pp_in = (gi > 0);
         const bool pp_out = (gi + 1 < groups_.size());
-        sc.track_opts["s7"] = std::format("mode=tp_ep;stage={};stages={}{}{}{}{}",
+        sc.track_opts["s7"] = std::format("mode=tp_ep;stage={};stages={}{}{}{}{}{}",
                                           static_cast<size_t>(k) - grp.stage_begin, grp.world(),
                                           pp_in ? ";pp_in=1" : "", pp_out ? ";pp_out=1" : "",
-                                          tp_host ? ";host=1" : "", tp_nvlink ? ";nvlink=1" : "");
+                                          tp_host ? ";host=1" : "", tp_nvlink ? ";nvlink=1" : "",
+                                          tp_native ? ";native=1" : "");
       }
     } else {
       auto so = s3o;
@@ -907,6 +935,7 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
         }
       }
     }
+    const char* send_way = tp_ep_send_way(*tp_ptrs[0]);
     link_tp_ep_stages(tp_ptrs, host);
     std::string err = check_tp_ep_links(tp_ptrs);
     if (!err.empty() && !host && cfg_.link == "auto") {
@@ -917,7 +946,7 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
     if (!err.empty()) fail("s7: tp_ep link check failed: {}", err);
     if (gi < group_tp_ep_host_link_.size()) group_tp_ep_host_link_[gi] = host;
     tp_ep_host_link_ = tp_ep_host_link_ || host;
-    std::fprintf(stderr, "[vx] tp_ep link: %s\n", host ? "host mailbox" : "direct (P2P)");
+    std::fprintf(stderr, "[vx] tp_ep link: %s, rows go %s\n", host ? "host mailbox" : "direct (P2P)", send_way);
   };
   auto link_pp_pair_idx = [&](size_t src_idx, size_t dst_idx) {
     const int a = cfg_.stages[src_idx].device, b = cfg_.stages[dst_idx].device;

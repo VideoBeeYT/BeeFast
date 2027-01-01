@@ -207,15 +207,16 @@ def main():
     c.rrect_grad(810, 196, 730, 318, (19, 36, 64), (14, 25, 46), outline=BORDER, r=22)
     c.rrect(810, 218, 6, 274, fill=AMBER, r=3, width=1)
     c.text(844, 220, "DECODE", 17, "bold", AMBER)
-    c.text(844, 246, "403.8", 96, "bold", TEXT)
-    ux = 844 + c.text_w("403.8", 96, "bold") + 16
+    c.text(844, 246, "428.2", 96, "bold", TEXT)
+    ux = 844 + c.text_w("428.2", 96, "bold") + 16
     c.text(ux, 302, "tok/s", 30, "bold", AMBER)
-    c.pill_right(1510, 254, "PEAK 422.1", AMBER, h=32, size=14)
-    c.text(844, 372, "Median of 3  |  single stream  |  DFlash2-B16 drafter", 18, "regular", MUTED)
+    c.pill_right(1510, 254, "PR #9 OPT-IN", AMBER, h=32, size=14)
+    c.text(844, 372, "Drawn drafts (PR #9)  |  contributor rig 250 W  |  code prompt",
+           18, "regular", MUTED)
     c.text(844, 414, "TARGET 500 TOK/S", 13, "bold", DIM)
-    c.text(1456, 414, "81%", 13, "bold", AMBER, anchor="ra")
-    progress_bar(c, 844, 438, 612, 403.76 / 500.0, AMBER)
-    c.text(844, 462, "E[tau] 9.68  (765 / 79 tokens)  |  TTFT 121 ms  |  PLE-keeper resident",
+    c.text(1456, 414, "86%", 13, "bold", AMBER, anchor="ra")
+    progress_bar(c, 844, 438, 612, 428.2 / 500.0, AMBER)
+    c.text(844, 462, "Reference rig: 403.8 median / 422.1 peak  |  E[tau] 9.68  |  121 ms TTFT",
            14.5, "regular", MUTED)
 
     # ---------------- stack cards ----------------
@@ -229,7 +230,7 @@ def main():
         (568, "THE KERNELS", GREEN, icon_stack, [
             "VTQ QP arena + direct decode",
             "Fused hc3 VTQ  |  GDN/QSA fuse",
-            "4-stream prefill  |  WY2 GDN",
+            "4-stream prefill  |  WY2 GDN  |  drawn draft",
             "Volta FA2  |  cuBLAS MoE  |  P2P",
         ]),
         (1076, "THE RIG", PURPLE, icon_wave, [
@@ -270,7 +271,7 @@ def main():
     # ---------------- footer ----------------
     c.line(60, 932, 1540, 932, BORDER, 1.4)
     c.text(60, 948, "BeeFast  |  github.com/VideoBeeYT", 14.5, "regular", MUTED)
-    c.text(1540, 948, "Warm runs on the UnderVolta test rig.  Next: 500 decode  (6,000 + 6,500 prefill smashed).",
+    c.text(1540, 948, "Reference rig (200 W) + PR #9 contributor rig (250 W).  6,000 + 6,500 prefill smashed.  Next: 500 decode.",
            14.5, "semibold", GOLD, anchor="ra")
 
     out = c.save()

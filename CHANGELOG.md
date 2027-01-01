@@ -22,6 +22,7 @@ versioning and every release has a matching git tag and GitHub Release; see
 - **`VX_TP_PUSH_SPLIT` default on (after v0.4.0):** splits direct-link row transfer + add into two GPU jobs when bulk push is active; set `VX_TP_PUSH_SPLIT=0` to use the single-job path.
 - **Native peer atomics are asked before the cards load (PR #8, rezzabmaster/Sibalabs):** the TP-EP link learns how the rows go (bulk, 8-byte or 16-byte packets) before the graphs are recorded, so NVLink machines keep LL8/LL16; linking may only drop the direct-atomic path, never add it. The `[vx] tp_ep link:` log line now names how the rows go.
 - **CI builds and runs the host-only fixtures on every push and PR** (no GPU needed), so stale test expectations are caught automatically.
+- **README results table and results image include PR #9's drawn-draft decode numbers** (428.2 tok/s best, contributor 250 W rig, opt-in), clearly labelled next to the reference-rig 403.8 median / 422.1 peak.
 
 ### Fixed
 

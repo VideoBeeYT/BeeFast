@@ -200,7 +200,7 @@ def main():
     c.text(94, 414, "TARGET 6,500 - SMASHED (125%)", 13, "bold", DIM)
     c.text(706, 414, "125%", 13, "bold", BLUE, anchor="ra")
     progress_bar(c, 94, 438, 612, min(1.0, 8148.0 / 6500.0), BLUE)
-    c.text(94, 462, "P1+P3 prefill  |  WY2 GDN  |  dense-all Volta FA2  |  cuBLAS MoE",
+    c.text(94, 462, "4 CUDA streams  |  two-half reads  |  unpack-ahead  |  cuBLAS MoE",
            14.5, "regular", MUTED)
 
     # decode card
@@ -229,7 +229,7 @@ def main():
         (568, "THE KERNELS", GREEN, icon_stack, [
             "VTQ QP arena + direct decode",
             "Fused hc3 VTQ  |  GDN/QSA fuse",
-            "P1+P3 prefill  |  WY2 GDN",
+            "4-stream prefill  |  WY2 GDN",
             "Volta FA2  |  cuBLAS MoE  |  P2P",
         ]),
         (1076, "THE RIG", PURPLE, icon_wave, [
@@ -270,7 +270,7 @@ def main():
     # ---------------- footer ----------------
     c.line(60, 932, 1540, 932, BORDER, 1.4)
     c.text(60, 948, "BeeFast  |  github.com/VideoBeeYT", 14.5, "regular", MUTED)
-    c.text(1540, 948, "Warm runs on the UnderVolta test rig.  Next: 6,500 prefill / 500 decode  (6,000 milestone reached).",
+    c.text(1540, 948, "Warm runs on the UnderVolta test rig.  Next: 500 decode  (6,000 + 6,500 prefill smashed).",
            14.5, "semibold", GOLD, anchor="ra")
 
     out = c.save()

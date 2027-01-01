@@ -8,7 +8,7 @@ with cards, host, drivers, cooling, ambient, model revisions and flags.
 
 | Metric | Result | Target | Status |
 | --- | ---: | ---: | --- |
-| Prefill, 4,096-token prompt (warm steady) | **8,148 tok/s** in 0.503 s at 200 W (8,213 at 250 W) | 6,500 tok/s (stretch) | **6,500 target smashed ? 125%** (PR #2, v0.4.0) |
+| Prefill, 4,096-token prompt (warm steady) | **8,148 tok/s** in 0.503 s at 200 W (8,213 at 250 W) | 6,500 tok/s (stretch) | **6,500 target smashed - 125%** (PR #2, v0.4.0) |
 | Decode, code prompt, 256 tokens, greedy T=0 | **403.8 tok/s median / 422.1 tok/s peak** | 500 tok/s | 81% median / 84% peak, **not reached** |
 | Speculation efficiency | E[tau] 9.68 (765 tokens / 79 windows) | - | mean accepted window length |
 | Decode TTFT | 121 ms | - | first token after prompt prefill |

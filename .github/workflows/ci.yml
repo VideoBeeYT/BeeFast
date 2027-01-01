@@ -70,8 +70,8 @@ jobs:
 
       # The fixtures are host-side unit tests (policy, plan, protocol, quant
       # formats); they need no GPU and must pass on a CPU-only runner.
-      # GCC 13 is the project toolchain (install.sh / CUDA 12.9); the runner's
-      # default GCC 15 rejects the upstream AVX-512 lambda target attributes.
+      # GCC 13 is the project toolchain (install.sh); the runner's default
+      # GCC 15 rejects the upstream AVX-512 lambda target attributes.
       - name: Install GCC 13
         run: |
           sudo apt-get update

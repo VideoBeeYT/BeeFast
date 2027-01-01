@@ -329,7 +329,7 @@ Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret
 | **`VX_DECODE_DCP`** | `auto` | Topology-adaptive Decode Context Parallelism across fast P2P/NVLink (`world` in `{2,3,4}` at `ctx>=8192`; `auto\|1\|0`). |
 | **`VX_TP_LL16`** | `1` | NVLink `LL16` low-latency AllReduce for `TP+EP` decode windows (`0`=legacy path). |
 | **`VX_TP_LL16_EAGER`** | `1` | Concurrent peer prefetch on `WORLD=4` `SS4` (`0`=disable). |
-| **`VX_TP_PUSH_SPLIT`** | `0` | Two cards on a direct link (`0`=one job covers everything, `1`=a single block copies the rows and adds up the parts of the two cards, then the adding into the lanes spreads over all compute units). The switch acts only while rows go in one bulk push (`VX_TP_LL8=0`, or the default on a PCIe link that takes the bulk push by itself); while they go in small packets (LL8, the default over NVLink) it does nothing. |
+| **`VX_TP_PUSH_SPLIT`** | `1` | Two cards on a direct link (default `1` splits into move/add jobs; `0` = one job covers everything). The switch acts only while rows go in one bulk push (`VX_TP_LL8=0`, or on a PCIe direct link using bulk push); while rows go in small packets (LL8, default over NVLink) it does nothing. |
 
 ### 4.6 Offloading, Dynamic Budget Planner & Storage
 

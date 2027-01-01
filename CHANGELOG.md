@@ -78,7 +78,7 @@ versioning and every release has a matching git tag and GitHub Release; see
 
 ### Added
 
-- **Optional `VX_TP_PUSH_SPLIT=1` (PR #7, rezzabmaster/Sibalabs):** off by default; splits direct-link row transfer + add into two GPU jobs for a small gain when bulk push is active.
+- **`VX_TP_PUSH_SPLIT` default on (PR #7, rezzabmaster/Sibalabs):** splits direct-link row transfer + add into two GPU jobs when bulk push is active; set `VX_TP_PUSH_SPLIT=0` to use the single-job path.
 - **Logits of prefill can be written and compared on two cards, by Sibalabs:**
   - `--logits-out` and `--kl-ref` of `vx-prefill prefill` now also
     work on two cards (TP-EP); until now they worked on one card only.

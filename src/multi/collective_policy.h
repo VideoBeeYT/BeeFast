@@ -92,10 +92,10 @@ inline bool parse_tp_direct_push_env(const char* v) noexcept {
   return (v != nullptr && *v != '\0') ? (std::atoi(v) != 0) : false;
 }
 
-// VX_TP_PUSH_SPLIT is on for 1, 2, true, on, yes and force in any case; a null, empty, 0, false, off, no, auto or any other word is off.
+// VX_TP_PUSH_SPLIT defaults on when unset/empty; on for 1, 2, true, on, yes and force; 0, false, off, no, auto or other words turn it off.
 inline bool parse_tp_push_split_env(const char* v) {
-  if (v == nullptr) {
-    return false;
+  if (v == nullptr || *v == '\0') {
+    return true;
   }
   const std::optional<std::string> t = vx::cli::norm_tri_auto01(std::string_view(v));
   return t.has_value() && *t == "1";

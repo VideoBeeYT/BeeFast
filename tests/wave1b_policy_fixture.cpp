@@ -15,6 +15,7 @@
 #include "mistral5/mistral5_collective_plan.h"
 #include "multi/collective_policy.h"
 #include "multi/exec_topology.h"
+#include "multi/tp_push_pack.h"
 #include "spec/ple_host_worker.h"
 #include "spec/topk_lse_policy.h"
 #include "tier/thp_policy.h"
@@ -183,8 +184,14 @@ void test_comm_link_collective_selector() {
   CHECK(!parse_tp_push_split_env("auto"));
   CHECK(parse_tp_push_split_env("1"));
   CHECK(parse_tp_push_split_env("2"));
+  CHECK(!parse_tp_push_pack_env(nullptr));
+  CHECK(!parse_tp_push_pack_env(""));
+  CHECK(!parse_tp_push_pack_env("0"));
+  CHECK(!parse_tp_push_pack_env("off"));
+  CHECK(parse_tp_push_pack_env("1"));
 
-  bool found_ll16_f16 = false, found_dp = false, found_w2 = false, found_split = false;
+  bool found_ll16_f16 = false, found_dp = false, found_w2 = false, found_split = false,
+       found_pack = false;
   for (const auto& e : vx::kPublicEnvVars) {
     if (e.name == "VX_TP_LL16_F16") {
       found_ll16_f16 = true;
@@ -198,9 +205,55 @@ void test_comm_link_collective_selector() {
     } else if (e.name == "VX_TP_PUSH_SPLIT") {
       found_split = true;
       CHECK(e.default_val == "1");
+    } else if (e.name == "VX_TP_PUSH_PACK") {
+      found_pack = true;
+      CHECK(e.default_val == "0");
     }
   }
-  CHECK(found_ll16_f16 && found_dp && found_w2 && found_split);
+  CHECK(found_ll16_f16 && found_dp && found_w2 && found_split && found_pack);
+}
+
+void test_tp_push_pack() {
+  using namespace vx::multi;
+  CHECK(kTpPackNumbers == 256);
+  CHECK(kTpPackPackets == 86);
+  CHECK(kTpPackPackets * 3 >= kTpPackNumbers);
+
+  const uint32_t xs[] = {0x7FC00000u, 0x00000000u, 0x80000000u, 0x7F800000u, 0x3F800000u, 0xC0490FDBu};
+  const uint32_t ys[] = {0x3F800000u, 0xFFFFFFFFu, 0x7F800000u, 0x00000000u, 0x80000000u, 0x3F000000u};
+  const uint32_t zs[] = {0x7FC00001u, 0x00000000u, 0x80000001u, 0x7F800001u, 0x3F800001u, 0xFFFFFFFFu};
+  for (int i = 0; i < 6; ++i) {
+    const uint32_t ticket = tp_pack_ticket(kTpPackPackets);
+    const TpPackWords p = tp_pack_make(xs[i], ys[i], zs[i], ticket);
+    CHECK(p.w0 == xs[i]);
+    CHECK(p.w2 == ys[i]);
+    CHECK(tp_pack_third(p) == zs[i]);
+    CHECK(tp_pack_fresh(p, ticket));
+  }
+
+  const uint32_t now = tp_pack_ticket(kTpPackPackets);
+  const uint32_t before = tp_pack_ticket(kTpPackPackets - 1);
+  const TpPackWords fresh = tp_pack_make(0x3F800000u, 0xC0000000u, 0x40490FDBu, now);
+  CHECK(!tp_pack_fresh(fresh, before));
+  CHECK(tp_pack_fresh(fresh, now | 0x10000u));
+
+  const TpPackWords stale = tp_pack_make(0x3F800000u, 0xC0000000u, 0x40490FDBu, before);
+  TpPackWords mix_old_new = fresh;
+  mix_old_new.w2 = stale.w2;
+  mix_old_new.w3 = stale.w3;
+  TpPackWords mix_new_old = stale;
+  mix_new_old.w0 = fresh.w0;
+  mix_new_old.w1 = fresh.w1;
+  CHECK(!tp_pack_fresh(mix_old_new, now));
+  CHECK(!tp_pack_fresh(mix_old_new, before));
+  CHECK(!tp_pack_fresh(mix_new_old, now));
+  CHECK(!tp_pack_fresh(mix_new_old, before));
+
+  const TpPackWords zeros{0u, 0u, 0u, 0u};
+  CHECK(!tp_pack_fresh(zeros, tp_pack_ticket(0)));
+
+  CHECK(tp_pack_ticket(65535u) == 0u);
+  CHECK(tp_pack_ticket(65534u) == 65535u);
 }
 
 void test_topk64_lse_merge_and_boundaries() {
@@ -815,6 +868,7 @@ int main() {
   test_mistral5_fused_collective_planner();
   test_ss4_bounds_and_ll16_default_parity();
   test_a1_thp_buddyinfo_and_a2_s7_late_ple();
+  test_tp_push_pack();
   std::printf("wave1b_policy_fixture: ALL %d CHECKS PASSED\n", g_checks);
   return 0;
 }

@@ -8,6 +8,14 @@ versioning and every release has a matching git tag and GitHub Release; see
 
 ### Changed
 
+- **16-byte swap packets, by Sibalabs:**
+  - A new setting, VX_TP_PUSH_PACK, is off by default and
+    changes nothing while it is off. With 1, two cards on a
+    direct link run one job that swaps and adds the lane
+    parts, both swaps of a layer, in 16-byte packets of whole
+    FP32 numbers. On a PCIe pair VX_TP_LL8 needs no value;
+    over NVLink it must be 0; 1 rejects the load.
+
 - **Drawn draft words, by Sibalabs:**
   - A new setting, VX_DFLASH2_DRAW, takes a number above 0. For
     a chat that samples (temperature above 0) without a grammar,

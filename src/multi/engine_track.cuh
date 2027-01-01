@@ -4725,7 +4725,7 @@ struct Stage {
   uint32_t* out_hflag = nullptr;
   bool host_link = false;              // this stage's incoming link is the host mailbox
   bool nvlink_clique = false;          // verified all-pairs direct NVLink + native atomic P2P across TP+EP group
-  bool native_p2p = false;             // every pair holds native peer atomics (NVLink); filled in at linking time
+  bool native_p2p = false;             // learned at load, before the graphs are recorded; linking may only clear it
   multi::ExecTopologyDesc exec_topo{}; // runtime topology descriptor driving all collective/fusion dispatch
   Link* link = nullptr;                // device (stage K < N-1)
   Link h_link{};                       // host mirror of link
@@ -5868,6 +5868,7 @@ void prepare_load(Engine::Impl& e) {
   const bool pp_out = tp_ep && o.count("pp_out") && parse_s7_i("pp_out", o.at("pp_out")) != 0;
   const bool opt_host = tp_ep && o.count("host") && parse_s7_i("host", o.at("host")) != 0;
   const bool opt_nvlink = tp_ep && o.count("nvlink") && parse_s7_i("nvlink", o.at("nvlink")) != 0;
+  const bool opt_native = tp_ep && o.count("native") && parse_s7_i("native", o.at("native")) != 0;
   if (n <= 1) return;
   if (k < 0 || k >= n) fail("s7: stage {} of {}", k, n);
   if (tp_ep) {
@@ -5963,6 +5964,7 @@ void prepare_load(Engine::Impl& e) {
     s->h_tpep.dcp_q_heads = s->dcp_q_heads;
     s->host_link = opt_host;
     s->nvlink_clique = opt_nvlink && !opt_host;
+    s->native_p2p = opt_native && !opt_host;
     s->exec_topo.rank = k;
     s->exec_topo.world = n;
     s->exec_topo.sm_count = query_gpu_sm_count(e.cfg.device);
@@ -6305,6 +6307,13 @@ bool host_link(const gpu::Engine& to) {
   return b && b->host_link;
 }
 
+const char* tp_ep_send_way(const gpu::Engine& to) {
+  const Stage* b = stage_of(const_cast<gpu::Engine&>(to).impl());
+  if (b && gpu::s7track::tp_ll16_enabled(b, 1)) return "in 16-byte packets";
+  if (b && gpu::s7track::tp_ll8_enabled(b, 1)) return "in 8-byte packets";
+  return "in bulk";
+}
+
 std::string check_link(gpu::Engine& from, gpu::Engine& to) {
   S7DevGuard dev_guard;
   using namespace gpu::s7track;
@@ -6597,7 +6606,8 @@ void link_tp_ep_stages(const std::vector<gpu::Engine*>& stages, bool host_mailbo
     s->h_tpep.terminal_topk_lse = term_topk_ptr;
     s->host_link = host_mailbox;
     if (host_mailbox || !full_p2p_mesh) s->nvlink_clique = false;
-    s->native_p2p = full_p2p_mesh;
+    // The graphs of these stages are already recorded, so this flag may only drop here.
+    s->native_p2p = s->native_p2p && full_p2p_mesh;
     s->exec_topo.rank = k;
     s->exec_topo.world = world;
     s->exec_topo.link_kind = host_mailbox

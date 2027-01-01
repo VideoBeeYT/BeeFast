@@ -32,6 +32,9 @@ bool stage_info(const gpu::Engine& e, int* k, int* n);
 // (boards without P2P between the two cards).
 void link_stages(gpu::Engine& from, gpu::Engine& to, bool host_mailbox = false);
 bool host_link(const gpu::Engine& to);  // the stage's incoming link is the host mailbox
+// How the recorded graphs of this group move its rows: bulk or one of the packet kinds.
+// Queried before the stages are linked; linking can still change the answer.
+const char* tp_ep_send_way(const gpu::Engine& to);
 // End-to-end check of a link outside the graphs: a known pattern of the largest window through the inbox, compared on
 // the receiving card. Returns "" or what went wrong.
 std::string check_link(gpu::Engine& from, gpu::Engine& to);

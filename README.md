@@ -4,7 +4,6 @@
 <a href="https://github.com/VideoBeeYT/BeeFast/releases/tag/v0.4.0"><img src="assets/badges/version.svg" alt="Version v0.4.0"></a>
 <a href="#supported-gpus-and-safety"><img src="assets/badges/arch.svg" alt="Arch: V100 / V100S sm_70"></a>
 <a href="#-current-headline-results"><img src="assets/badges/scope.svg" alt="Scope: Qwen4-35B-A3B"></a>
-<a href="#license-and-credits"><img src="assets/badges/upstream.svg" alt="Upstream: VoltaXceed v1.1.0"></a>
 <a href="LICENSE"><img src="assets/badges/license.svg" alt="License: MIT"></a>
 <a href="https://github.com/VideoBeeYT/BeeFast/stargazers"><img src="https://img.shields.io/github/stars/VideoBeeYT/BeeFast?style=for-the-badge&logo=github&color=FFC83D&labelColor=121A23" alt="GitHub stars"></a>
 </div>

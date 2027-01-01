@@ -8,6 +8,17 @@ versioning and every release has a matching git tag and GitHub Release; see
 
 ### Changed
 
+- **Drawn draft words, by Sibalabs:**
+  - A new setting, VX_DFLASH2_DRAW, takes a number above 0. For
+    a chat that samples (temperature above 0) without a grammar,
+    with a drafter that has no thread of its own and that does
+    have pair scores, the drafter proposes a chain and at each
+    position of that chain one word is drawn from the 16 best
+    drafter words for that position, with the odds sharpened by
+    the number, so the checking model keeps its own odds. It is
+    off by default, and drawn drafts, drawn words, short drafts
+    and drawing time appear in the per-request statistics line.
+
 - **`VX_TP_PUSH_SPLIT` default on (after v0.4.0):** splits direct-link row transfer + add into two GPU jobs when bulk push is active; set `VX_TP_PUSH_SPLIT=0` to use the single-job path.
 - **Native peer atomics are asked before the cards load (PR #8, rezzabmaster/Sibalabs):** the TP-EP link learns how the rows go (bulk, 8-byte or 16-byte packets) before the graphs are recorded, so NVLink machines keep LL8/LL16; linking may only drop the direct-atomic path, never add it. The `[vx] tp_ep link:` log line now names how the rows go.
 - **CI builds and runs the host-only fixtures on every push and PR** (no GPU needed), so stale test expectations are caught automatically.

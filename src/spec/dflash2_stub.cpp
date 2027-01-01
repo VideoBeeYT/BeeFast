@@ -88,4 +88,5 @@ void release_replica_draft_device(int) {}
 ScopedPinnedDraftDevice::ScopedPinnedDraftDevice(int) {}
 ScopedPinnedDraftDevice::~ScopedPinnedDraftDevice() = default;
 
+bool take_drawn(Session*, int, DrawnDraft&) { return false; }
 }  // namespace vx::spec::dflash2

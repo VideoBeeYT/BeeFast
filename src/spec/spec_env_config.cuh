@@ -952,6 +952,8 @@ struct SpecEngine::Impl {
   // ---- device sampler (dsampler_dev.cuh) -----------------------------------------------------------------------------
   bool dsamp = false, ds_on = false;  // buffers allocated / drafting sampled trees on the device
   int ds_qcap = 0, ds_qall = 0, ds_words = 0, ds_ncap = 0, ds_nreq = 0;  // q' slots kept for the walk / + temporary slots / param cap
+  static constexpr int kDsDrawnRows = 16;  // rows kept for odds drawn on the host
+  int ds_drawn_row0 = -1;                  // first of those rows, -1 when there are none
   static constexpr int kDsPen = kDeviceSamplerPenaltyWindowMax;  // penalty-list entries per row (distinct tokens of the penalty window)
   float* ds_qrows = nullptr;                 // [qcap][V] drafter rows of sampled nodes: q' stays here for the walk
   ds::RowDist *ds_qdist = nullptr, *ds_tdist = nullptr;
@@ -3561,11 +3563,14 @@ struct SpecEngine::Impl {
     const size_t nreq = static_cast<size_t>(std::max(sc.max_req, 1)), nparam = static_cast<size_t>(ds_nreq);
     const size_t L = static_cast<size_t>(ds::kMaxList);
     ds_qrows = ds_alloc<float>(static_cast<size_t>(ds_qall) * V);
-    ds_qdist = ds_alloc<ds::RowDist>(static_cast<size_t>(ds_qall));
+    const size_t own = draw::tau_from_env(std::getenv("VX_DFLASH2_DRAW")) > 0.0
+                           ? static_cast<size_t>(kDsDrawnRows) : 0;
+    ds_drawn_row0 = own > 0 ? ds_qall : -1;
+    ds_qdist = ds_alloc<ds::RowDist>(static_cast<size_t>(ds_qall) + own);
     ds_tdist = ds_alloc<ds::RowDist>(static_cast<size_t>(Rm));
-    ds_qids = ds_alloc<int32_t>(static_cast<size_t>(ds_qall) * L);
+    ds_qids = ds_alloc<int32_t>((static_cast<size_t>(ds_qall) + own) * L);
     ds_tids = ds_alloc<int32_t>(static_cast<size_t>(Rm) * L);
-    ds_qe = ds_alloc<double>(static_cast<size_t>(ds_qall) * L);
+    ds_qe = ds_alloc<double>((static_cast<size_t>(ds_qall) + own) * L);
     ds_te = ds_alloc<double>(static_cast<size_t>(Rm) * L);
     ds_masks = ds_alloc<uint32_t>(rows * static_cast<size_t>(ds_words));
     ds_pt = ds_alloc<int32_t>(rows * kDsPen);

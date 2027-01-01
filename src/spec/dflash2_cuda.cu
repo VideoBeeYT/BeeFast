@@ -4,6 +4,7 @@
 #include "spec/batch_cohort_policy.h"
 #include "spec/solo_lookahead.h"
 #include "spec/dflash2_engine.cuh"
+#include "spec/odds_probe.h"
 #include "spec/drafter_file.h"
 #include "platform/platform.h"
 
@@ -844,6 +845,11 @@ struct Session {
     bool src_is_dev = false;
     uint64_t early_l45_seq = 0;
   };
+  double draw_tau = 0.0;
+  DrawnDraft drawn;
+  uint64_t draw_drafts = 0, draw_words = 0, draw_short = 0;
+  double draw_us = 0.0;
+
   struct WorkerResult {
     bool valid = false;
     int req = -1;
@@ -2893,6 +2899,17 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
     D2_CK(cudaEventCreateWithFlags(&s->tap_copy_done_ev, cudaEventDisableTiming));
     D2_CK(cudaEventCreateWithFlags(&s->draft_done_ev, cudaEventDisableTiming));
 
+  s->draw_tau = draw::tau_from_env(std::getenv("VX_DFLASH2_DRAW"));
+  if (s->draw_tau > 0.0) {
+    // No pair scores to draw from, so drop back to best-of.
+    if (s->is_dmtp || !s->engine || !s->engine->keep_pairs()) {
+      s->draw_tau = 0.0;
+      std::fprintf(stderr, "dflash2: drawing off, drafter has no pair scores\n");
+    } else {
+      std::fprintf(stderr, "dflash2: guesses are drawn, tau=%.3f\n", s->draw_tau);
+    }
+  }
+
     if (!worker_explicit && s->draft_device == target_device && s->draft_device2 < 0) {
       // Same-GPU Zero-Copy direct mode for standalone DFlash2 and DMTP: skip worker thread wakeup,
       // 16-slot staging ring, and concurrent same-GPU stream contention (keep async worker + early_l45
@@ -3165,6 +3182,11 @@ void reset_req(Session* s, int req) {
       for (int r = 1; r <= 16; ++r) {
         if (s->verify_counts[r]) std::fprintf(stderr, " r%d=%u/%.4f", r, s->verify_counts[r], s->verify_totals[r]);
       }
+      if (s->draw_tau > 0) {
+        std::fprintf(stderr, " drawn=%llu drawn_words=%llu drawn_short=%llu drawn_us=%.1f",
+                     (unsigned long long)s->draw_drafts, (unsigned long long)s->draw_words,
+                     (unsigned long long)s->draw_short, s->draw_us);
+      }
       std::fprintf(stderr, "\n");
     }
     s->w0_ticket = {};
@@ -3178,6 +3200,8 @@ void reset_req(Session* s, int req) {
     s->req_hit = s->req_used = s->req_short = s->req_same = s->req_long = 0;
     s->w0_hits = s->w0_attempts = s->draft_wait_count = 0;
     s->draft_wait_total = 0;
+    s->draw_drafts = s->draw_words = s->draw_short = 0;
+    s->draw_us = 0;
     std::fill_n(s->verify_counts, 17, 0u);
     std::fill_n(s->verify_totals, 17, 0.0);
     s->w0_pred_valid = false;
@@ -5773,6 +5797,15 @@ int try_handoff(Session* s, int req, int32_t root_token, int root_pos,
   return 2;
 }
 
+bool take_drawn(Session* s, int root_pos, DrawnDraft& out) {
+  if (!s) return false;
+  std::lock_guard<std::mutex> lk(s->mu);
+  const bool hit = s->drawn.n > 0 && s->drawn.root_pos == root_pos;
+  if (hit) out = s->drawn;
+  s->drawn.n = 0;
+  return hit;
+}
+
 bool propose_chain(Session* s, const DraftReq& req,
                    std::vector<int32_t>& out_tokens,
                    std::vector<float>& out_q,
@@ -5784,6 +5817,7 @@ bool propose_chain(Session* s, const DraftReq& req,
   if (out_branches) out_branches->clear();
   if (!s || !s->engine || !s->slot_valid(req.req)) return false;
   std::lock_guard<std::mutex> lk(s->mu);
+  s->drawn.n = 0;
   if (s->staged_commit.valid) {
     s->flush_staged_commit_unlocked();
     s->wait_worker_idle();
@@ -5904,6 +5938,16 @@ bool propose_chain(Session* s, const DraftReq& req,
     s->draft_wait_total += ms;
   }
 
+  if (odds::on()) {
+    int places = M < odds::kPlaces ? M : odds::kPlaces;
+    std::vector<int32_t> words(places * odds::kWords);
+    std::vector<float> scores(places * odds::kWords * odds::kWords);
+    if (s->engine->read_pair_scores(places, req.root_token, words.data(), scores.data())) {
+      odds::DraftHead h{odds::kDraftMagic, req.req, req.root_pos, req.root_token, places};
+      odds::put(odds::pack_draft(h, raw_toks, words.data(), scores.data()));
+    }
+  }
+
   int valid_M = 0;
   while (valid_M < M && raw_toks[valid_M] >= 0) ++valid_M;
   const bool depleted = (valid_M < M);
@@ -6014,7 +6058,10 @@ bool propose_chain(Session* s, const DraftReq& req,
   }
 
   std::vector<DmtpFreeSlotBranch> chosen_br;
-  const bool allow_d2_tree = (s->d2_tree_mode > 0) && (!offload_mode_now || s->d2_tree_explicit);
+  // Stale scores on a worker draft or a pinned mask would break the odds.
+  const bool drawing = s->draw_tau > 0.0 && req.draw_ok && !s->worker_on && !depleted && pld_mask == 0;
+  const bool allow_d2_tree = (s->d2_tree_mode > 0) &&
+                             (!offload_mode_now || s->d2_tree_explicit) && !drawing;
   if (allow_d2_tree && (!req.relaxed_now || s->d2_tree_mode == 1) &&
       out_branches && max_save_branches > 0 && take > 0 && !req.has_grammar) {
     const int free_slots = std::min(std::max(0, bkt_rows - (1 + take)), max_save_branches);
@@ -6065,10 +6112,49 @@ bool propose_chain(Session* s, const DraftReq& req,
   out_q.clear();
   out_tokens.reserve(static_cast<size_t>(cap));
   out_q.reserve(static_cast<size_t>(cap));
-  for (int m = 0; m < take; ++m) {
-    out_tokens.push_back(raw_toks[m]);
-    out_q.push_back(raw_probs[m]);
-    if (req.eos_token >= 0 && raw_toks[m] == req.eos_token) break;
+  if (drawing && take > 0) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const int g = draw::draw_chain(take, s->engine->h_pair_words, s->engine->h_pair_scores,
+        s->draw_tau, req.draw_seed, req.root_pos, s->drawn.words, s->drawn.odds);
+    const double us = std::chrono::duration<double, std::micro>(
+                          std::chrono::steady_clock::now() - t0).count();
+    s->drawn.root_pos = req.root_pos;
+    int put = 0;
+    if (g > 0) {
+      for (int m = 0; m < g; ++m) {
+        const draw::Place& q = s->drawn.odds[m];
+        double share = 0.0;
+        // Share of the drawn word: e / S over its place's ids.
+        for (int i = 0; i < q.n; ++i) {
+          if (q.ids[i] == s->drawn.words[m]) {
+            share = q.S > 0.0 ? q.e[i] / q.S : 0.0;
+            break;
+          }
+        }
+        out_tokens.push_back(s->drawn.words[m]);
+        out_q.push_back(static_cast<float>(share));
+        ++put;
+        if (req.eos_token >= 0 && s->drawn.words[m] == req.eos_token) break;
+      }
+    }
+    s->drawn.n = put;
+    s->draw_drafts += 1;
+    s->draw_words += put;
+    if (g < take) s->draw_short += 1;
+    s->draw_us += us;
+    if (put == 0) {
+      for (int m = 0; m < take; ++m) {
+        out_tokens.push_back(raw_toks[m]);
+        out_q.push_back(raw_probs[m]);
+        if (req.eos_token >= 0 && raw_toks[m] == req.eos_token) break;
+      }
+    }
+  } else {
+    for (int m = 0; m < take; ++m) {
+      out_tokens.push_back(raw_toks[m]);
+      out_q.push_back(raw_probs[m]);
+      if (req.eos_token >= 0 && raw_toks[m] == req.eos_token) break;
+    }
   }
 
   const int max_sfx_cap = std::max(0, cap - static_cast<int>(chosen_br.size()));

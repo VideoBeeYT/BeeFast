@@ -27,7 +27,7 @@ versioning and every release has a matching git tag and GitHub Release; see
 ### Fixed
 
 - **GitHub release notes for v0.4.0 and v0.3.2 no longer show literal `?`** in place of dashes/arrows in titles and progress ranges; the published release bodies were re-saved with ASCII punctuation.
-- **README top badges no longer show the UPSTREAM pill** (`assets/badges/upstream.svg` removed); the upstream credit and MIT notice remain in the Credits section and `NOTICE.md`.
+- **README top badges no longer show the UPSTREAM pill** (its badge SVG was removed); the upstream credit and MIT notice remain in the Credits section and `NOTICE.md`.
 - **Wave1b host fixture matches the `VX_TP_PUSH_SPLIT` default-on:** it still expected the old off-by-default behaviour and failed on main.
 
 ## 0.4.0 - 2027-01-01

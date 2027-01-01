@@ -44,6 +44,7 @@
 #include "multi/multi_engine.h"
 #include "multi/peer_lifetime.h"
 #include "multi/stage.h"
+#include "multi/tp_push_pack.h"
 #include "spec/topk_lse_policy.h"
 
 namespace vx::gpu {
@@ -204,6 +205,94 @@ __device__ __forceinline__ uint32_t s7_ld_ll8_payload(const uint2* p) {
   asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(val) : "l"(u) : "memory");
   return val;
 }
+__device__ __forceinline__ void s7_st_pack(uint4* p, const multi::TpPackWords& w) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  asm volatile("st.relaxed.sys.global.v4.u32 [%0], {%1,%2,%3,%4};" ::
+                   "l"(p), "r"(w.w0), "r"(w.w1), "r"(w.w2), "r"(w.w3)
+               : "memory");
+#else
+  asm volatile("st.volatile.global.v4.u32 [%0], {%1,%2,%3,%4};" ::
+                   "l"(p), "r"(w.w0), "r"(w.w1), "r"(w.w2), "r"(w.w3)
+               : "memory");
+#endif
+}
+
+__device__ __forceinline__ multi::TpPackWords s7_ld_pack(const uint4* p) {
+  multi::TpPackWords o{};
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  asm volatile("ld.relaxed.sys.global.v4.u32 {%0,%1,%2,%3}, [%4];"
+               : "=r"(o.w0), "=r"(o.w1), "=r"(o.w2), "=r"(o.w3)
+               : "l"(p)
+               : "memory");
+#else
+  asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];"
+               : "=r"(o.w0), "=r"(o.w1), "=r"(o.w2), "=r"(o.w3)
+               : "l"(p)
+               : "memory");
+#endif
+  return o;
+}
+
+// Every store moves the slot's counter forward, and stores that follow a
+// wait which timed out move it too; both cards keep the same counts.
+__device__ __forceinline__ bool tp_pack_swap_block(
+    const TpEpView* tv, uint32_t* counts, int slot, int blk_id, int h_dim,
+    const uint32_t* mine, uint32_t* theirs, unsigned long long* st) {
+  const int tid = static_cast<int>(threadIdx.x);
+  const int rank = tv->rank;
+  const int other = 1 - rank;
+  const size_t plane = static_cast<size_t>(tv->ll8_rows_cap) * static_cast<size_t>(h_dim);
+  const size_t count_off =
+      (static_cast<size_t>(slot) * static_cast<size_t>(tv->ll8_rows_cap) *
+           static_cast<size_t>(h_dim / 256)) +
+      static_cast<size_t>(blk_id);
+  const uint32_t count = counts[count_off];
+  const uint32_t ticket = multi::tp_pack_ticket(count);
+
+  const size_t send_base =
+      (static_cast<size_t>(slot) * 2u + static_cast<size_t>(rank)) * plane +
+      static_cast<size_t>(blk_id) * 256u;
+  const size_t recv_base =
+      (static_cast<size_t>(slot) * 2u + static_cast<size_t>(other)) * plane +
+      static_cast<size_t>(blk_id) * 256u;
+  uint4* send = reinterpret_cast<uint4*>(tv->peer_ll8[other] + send_base);
+  const uint4* recv = reinterpret_cast<const uint4*>(tv->peer_ll8[rank] + recv_base);
+
+  bool timed_out = false;
+  if (tid < multi::kTpPackPackets) {
+    const int k = tid;
+    const multi::TpPackWords w =
+        multi::tp_pack_make(mine[3 * k], mine[3 * k + 1], mine[3 * k + 2], ticket);
+    s7_st_pack(send + k, w);
+
+    unsigned long long t_end = 0ull;
+    uint32_t spins = 0u;
+    multi::TpPackWords got{};
+    while (true) {
+      got = s7_ld_pack(recv + k);
+      if (multi::tp_pack_fresh(got, ticket)) break;
+      if ((++spins & 16383u) == 0u) {
+        if (!t_end) {
+          t_end = s7_gtime() + kWaitNs;
+        } else if (s7_gtime() > t_end) {
+          st[5] = 1ull;
+          timed_out = true;
+          break;
+        }
+      }
+    }
+    if (!timed_out) {
+      theirs[3 * k] = got.w0;
+      theirs[3 * k + 1] = got.w2;
+      theirs[3 * k + 2] = tp_pack_third(got);
+    }
+  }
+
+  const bool any_timed_out = __syncthreads_or(timed_out);
+  if (tid == 0) counts[count_off] = count + 1u;
+  return !any_timed_out;
+}
+
 // Release/acquire LL16 packet helpers (PTX ISA §8.2.4 / §8.4.2 / §8.9):
 // Write the 3 FP32 payload words first, then publish sequence tag (.w) with system-scope release;
 // receivers spin on .w with system-scope acquire before reading payload words.
@@ -1863,6 +1952,135 @@ __global__ void __launch_bounds__(256, 2) tp_ll8_allreduce_moe_inject_ss4_kernel
 #pragma unroll
       for (int o = 4; o > 0; o >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, o);
       if (w == 0) vx::kern::dense::p15::g_q8s_ss4[ss_slot][(r * 4 + s) * C_BLKS + c_blk] = tot;
+    }
+    __syncthreads();
+  }
+}
+
+template <int H_DIM = 2560>
+__global__ void __launch_bounds__(256, 2) tp_pack_allreduce_inject_ss4_kernel(
+    const exec::WindowHeader* hdr, const TpEpView* tv, int sync_id, uint32_t* counts,
+    const float* __restrict__ ybuf, const float* __restrict__ inj,
+    unsigned long long* st, float* __restrict__ hyper,
+    const float* __restrict__ next_nw, float* __restrict__ hyp4s, int ss_slot) {
+  constexpr int C_BLKS = H_DIM / 256;
+  const int n = hdr->n_rows;
+  const int total_blks = n * C_BLKS;
+  const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, warp = tid >> 5;
+  const int rank = tv->rank;
+  const int slot = sync_id & (kTpPushSlots - 1);
+  __shared__ uint32_t swap[2][258];
+  __shared__ float ws[4][8];
+
+  for (int blk_id = static_cast<int>(blockIdx.x); blk_id < total_blks;
+       blk_id += static_cast<int>(gridDim.x)) {
+    const int r = blk_id / C_BLKS;
+    const int c_blk = blk_id % C_BLKS;
+    const int i = c_blk * 256 + tid;
+    const size_t idx = static_cast<size_t>(r) * H_DIM + i;
+    swap[rank][tid] = __float_as_uint(ybuf[idx]);
+    if (tid < 2) {
+      swap[0][256 + tid] = 0u;
+      swap[1][256 + tid] = 0u;
+    }
+    __syncthreads();
+    if (!tp_pack_swap_block(tv, counts, slot, blk_id, H_DIM,
+                            swap[rank], swap[1 - rank], st)) return;
+
+    float acc = 0.f;
+    acc += __uint_as_float(swap[0][tid]);
+    acc += __uint_as_float(swap[1][tid]);
+
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      const size_t off = (static_cast<size_t>(r) * 4 + s) * H_DIM + i;
+      float* hp = hyper + off;
+      const float hv = fmaf(acc, inj[r * 4 + s], *hp);
+      *hp = hv;
+      hyp4s[off] = hv * __ldg(next_nw + static_cast<size_t>(s) * H_DIM + i);
+      float ss = hv * hv;
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+      if (lane == 0) ws[s][warp] = ss;
+    }
+    __syncthreads();
+    if (tid < 32) {
+      const int s = tid >> 3, w = tid & 7;
+      float tot = ws[s][w];
+#pragma unroll
+      for (int o = 4; o > 0; o >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, o);
+      if (w == 0)
+        vx::kern::dense::p15::g_q8s_ss4[ss_slot][(r * 4 + s) * C_BLKS + c_blk] = tot;
+    }
+    __syncthreads();
+  }
+}
+
+template <int H_DIM = 2560>
+__global__ void __launch_bounds__(256, 2) tp_pack_allreduce_moe_inject_ss4_kernel(
+    const exec::WindowHeader* hdr, const TpEpView* tv, int sync_id, uint32_t* counts,
+    const uint64_t* __restrict__ cell_ptr, const float* __restrict__ dbuf,
+    const float* __restrict__ wts, const float* __restrict__ sg,
+    const float* __restrict__ shared, int sh_sharded, const float* __restrict__ inj,
+    int n_used, unsigned long long* st, float* __restrict__ hyper,
+    const float* __restrict__ next_nw, float* __restrict__ hyp4s, int ss_slot) {
+  constexpr int C_BLKS = H_DIM / 256;
+  const int n = hdr->n_rows;
+  const int total_blks = n * C_BLKS;
+  const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, warp = tid >> 5;
+  const int rank = tv->rank;
+  const int slot = sync_id & (kTpPushSlots - 1);
+  __shared__ uint32_t swap[2][258];
+  __shared__ float ws[4][8];
+
+  for (int blk_id = static_cast<int>(blockIdx.x); blk_id < total_blks;
+       blk_id += static_cast<int>(gridDim.x)) {
+    const int r = blk_id / C_BLKS;
+    const int c_blk = blk_id % C_BLKS;
+    const int i = c_blk * 256 + tid;
+    const size_t idx = static_cast<size_t>(r) * H_DIM + i;
+    float part = 0.f;
+    for (int k = 0; k < n_used; ++k) {
+      const int c = r * n_used + k;
+      if (cell_ptr[c] != 0ull)
+        part = fmaf(wts[c], dbuf[static_cast<int64_t>(c) * H_DIM + i], part);
+    }
+    if (sh_sharded) part = fmaf(sg[r], shared[idx], part);
+
+    swap[rank][tid] = __float_as_uint(part);
+    if (tid < 2) {
+      swap[0][256 + tid] = 0u;
+      swap[1][256 + tid] = 0u;
+    }
+    __syncthreads();
+    if (!tp_pack_swap_block(tv, counts, slot, blk_id, H_DIM,
+                            swap[rank], swap[1 - rank], st)) return;
+
+    float acc = 0.f;
+    acc += __uint_as_float(swap[0][tid]);
+    acc += __uint_as_float(swap[1][tid]);
+    if (!sh_sharded) acc = fmaf(sg[r], shared[idx], acc);
+
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      const size_t off = (static_cast<size_t>(r) * 4 + s) * H_DIM + i;
+      float* hp = hyper + off;
+      const float hv = fmaf(acc, inj[r * 4 + s], *hp);
+      *hp = hv;
+      hyp4s[off] = hv * __ldg(next_nw + static_cast<size_t>(s) * H_DIM + i);
+      float ss = hv * hv;
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+      if (lane == 0) ws[s][warp] = ss;
+    }
+    __syncthreads();
+    if (tid < 32) {
+      const int s = tid >> 3, w = tid & 7;
+      float tot = ws[s][w];
+#pragma unroll
+      for (int o = 4; o > 0; o >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, o);
+      if (w == 0)
+        vx::kern::dense::p15::g_q8s_ss4[ss_slot][(r * 4 + s) * C_BLKS + c_blk] = tot;
     }
     __syncthreads();
   }
@@ -4754,6 +4972,7 @@ struct Stage {
   float* tp_ar_vram = nullptr;         // [rows_cap * H], VRAM (PCIe split AR staging)
   int ll8_rows_cap = 0;
   uint2* tp_ll8 = nullptr;             // [kTpPushSlots][world][ll8_rows_cap * H], VRAM (zero-fence LL8)
+  uint32_t* tp_pack_cnt = nullptr;     // per-place swap write counts, own VRAM
   int dcp_rows_cap = 0;
   int dcp_q_heads = 0;
   uint4* tp_dcp_ll16 = nullptr;        // Wave 2 (Pillar 5B) DCP 1-hop LL16: [2][world][dcp_rows_cap * dcp_q_heads * 86]
@@ -4820,14 +5039,18 @@ void tp_ep_reduce_combine(Engine::Impl& e, const exec::WindowHeader* hdr, int la
   e.ck();
 }
 
-inline bool tp_ll8_enabled(const Stage* s, int R) {
+inline int tp_ll8_env_setting() {
   static const int env = [] {
     const char* v = std::getenv("VX_TP_LL8");
     return (!v || !*v) ? -1 : (std::atoi(v) != 0 ? 1 : 0);
   }();
+  return env;
+}
+
+inline bool tp_ll8_enabled(const Stage* s, int R) {
   if (!s || !s->tp_ll8 || R <= 0 || R > s->ll8_rows_cap) return false;
   // NVLink: LL8; direct PCIe: bulk push; host mailbox: bulk push
-  return multi::use_tp_ll8(env, s->native_p2p);
+  return multi::use_tp_ll8(tp_ll8_env_setting(), s->native_p2p);
 }
 
 inline bool tp_ll8_hcnorm_on() {
@@ -4965,6 +5188,20 @@ inline bool tp_push_split_ready(const Stage* s, int R) {
   static const bool on = multi::parse_tp_push_split_env(std::getenv("VX_TP_PUSH_SPLIT"));
   return on && s->h_tpep.host == 0u && s->h_tpep.world == 2 && s->tp_ar_vram != nullptr &&
          R >= 1 && R <= s->rows_cap && (s->h_tpep.H % 4) == 0;
+}
+
+inline bool tp_push_pack_env_on() {
+  static const bool on = multi::parse_tp_push_pack_env(std::getenv("VX_TP_PUSH_PACK"));
+  return on;
+}
+
+// The LL8 buffer is shared, so only one packet width may use it at a time.
+// The test stays on local load-time facts; peer pointers arrive later.
+inline bool tp_push_pack_pair(const Stage* s) {
+  if (!tp_push_pack_env_on() || !s || !s->tp_pack_cnt) return false;
+  return s->h_tpep.host == 0 && s->h_tpep.world == 2 &&
+         !multi::use_tp_ll8(tp_ll8_env_setting(), s->native_p2p) &&
+         ((reinterpret_cast<uintptr_t>(s->tp_ll8) & 0xFu) == 0u);
 }
 
 void tp_push_allreduce_hc_down(Engine::Impl& e, const exec::WindowHeader* hdr, int sync_id, int R,
@@ -5236,6 +5473,12 @@ inline bool ss4_ll8_view_ready(const Stage* s) {
          s->ll8_rows_cap > 0 && s->tpep_view != nullptr;
 }
 
+inline bool tp_push_pack_ready(const Engine::Impl& e, const Stage* s, int R) {
+  return tp_push_pack_pair(s) && vx::kern::dense::p15::ss4_on() &&
+         (e.D.H == 2048 || e.D.H == 2560) && e.D.HC == 4 &&
+         multi::ss4_rows_in_bounds(R, s->ll8_rows_cap) && ss4_ll8_view_ready(s);
+}
+
 bool tp_push_allreduce_inject_hcnorm(Engine::Impl& e, const exec::WindowHeader* hdr, int sync_id, int R,
                                      const float* ybuf, const float* inj, float* hyper,
                                      const float* next_nw, float* rr_out, float* xn, int ldn, cudaStream_t st,
@@ -5243,6 +5486,21 @@ bool tp_push_allreduce_inject_hcnorm(Engine::Impl& e, const exec::WindowHeader* 
   Stage* s = stage_of(e);
   if (!s || !s->tp_ep) fail("s7: tp_push_allreduce_inject_hcnorm on non-tp_ep engine");
   if (R <= 0 || R > s->rows_cap) fail("s7: tp_push_allreduce_inject_hcnorm R={} exceeds rows_cap={}", R, s->rows_cap);
+  if (ss4_mode && tp_push_pack_ready(e, s, R) && next_nw && xn) {
+    const int ss_slot = vx::kern::dense::tc2_slot(st);
+    const unsigned int blocks = static_cast<unsigned int>((e.D.H / 256) * R);
+    if (e.D.H == 2048) {
+      tp_pack_allreduce_inject_ss4_kernel<2048><<<blocks, 256, 0, st>>>(
+          hdr, s->tpep_view, sync_id, s->tp_pack_cnt, ybuf, inj, s->stamps_dev,
+          hyper, next_nw, xn, ss_slot);
+    } else {
+      tp_pack_allreduce_inject_ss4_kernel<2560><<<blocks, 256, 0, st>>>(
+          hdr, s->tpep_view, sync_id, s->tp_pack_cnt, ybuf, inj, s->stamps_dev,
+          hyper, next_nw, xn, ss_slot);
+    }
+    e.ck();
+    return true;
+  }
   const multi::CollectivePlan plan = plan_stage_collective(e, s, R, /*is_moe=*/false);
   if (ss4_mode) {
     if (vx::kern::dense::p15::ss4_on() && tp_ll8_enabled(s, R) && next_nw && xn &&
@@ -5340,6 +5598,23 @@ bool tp_push_allreduce_moe_inject_hcnorm(Engine::Impl& e, const exec::WindowHead
   Stage* s = stage_of(e);
   if (!s || !s->tp_ep) fail("s7: tp_push_allreduce_moe_inject_hcnorm on non-tp_ep engine");
   if (R <= 0 || R > s->rows_cap) fail("s7: tp_push_allreduce_moe_inject_hcnorm R={} exceeds rows_cap={}", R, s->rows_cap);
+  if (ss4_mode && tp_push_pack_ready(e, s, R) && next_nw && xn && sh_sharded != 0) {
+    const int ss_slot = vx::kern::dense::tc2_slot(st);
+    const unsigned int blocks = static_cast<unsigned int>((e.D.H / 256) * R);
+    if (e.D.H == 2048) {
+      tp_pack_allreduce_moe_inject_ss4_kernel<2048><<<blocks, 256, 0, st>>>(
+          hdr, s->tpep_view, sync_id, s->tp_pack_cnt, cell_ptr, dbuf, wts, sg,
+          shared, sh_sharded, inj, e.D.n_used, s->stamps_dev, hyper, next_nw,
+          xn, ss_slot);
+    } else {
+      tp_pack_allreduce_moe_inject_ss4_kernel<2560><<<blocks, 256, 0, st>>>(
+          hdr, s->tpep_view, sync_id, s->tp_pack_cnt, cell_ptr, dbuf, wts, sg,
+          shared, sh_sharded, inj, e.D.n_used, s->stamps_dev, hyper, next_nw,
+          xn, ss_slot);
+    }
+    e.ck();
+    return true;
+  }
   const multi::CollectivePlan plan = plan_stage_collective(e, s, R, /*is_moe=*/true);
   if (ss4_mode) {
     if (vx::kern::dense::p15::ss4_on() && tp_ll8_enabled(s, R) && next_nw && xn &&
@@ -5476,6 +5751,7 @@ bool tp_push_allreduce_ybuf_moe_inject_hcnorm(Engine::Impl& e, const exec::Windo
 bool tp_try_direct_push_gemv(Engine::Impl& e, int sync_id, int R, int dt, const kern::GemvArgs& a, cudaStream_t st) {
   Stage* s = stage_of(e);
   if (!s || !s->tp_ep || !tp_ll8_p2p_mesh_ready(s) || R < 1 || R > 4 || R > s->ll8_rows_cap) return false;
+  if (tp_push_pack_pair(s)) return false;
   const multi::CollectivePlan plan = plan_stage_collective(e, s, R, /*is_moe=*/false);
   if (!plan.use_direct_push) return false;
   const kern::dense::EpDirectPushLL16 ep{
@@ -5933,7 +6209,16 @@ void prepare_load(Engine::Impl& e) {
     s->ll8_rows_cap = std::min(s->rows_cap, 128);
     const size_t ll8_elems = static_cast<size_t>(kTpPushSlots) * static_cast<size_t>(n) *
                              static_cast<size_t>(s->ll8_rows_cap) * static_cast<size_t>(s->H);
+    if (tp_push_pack_env_on() && tp_ll8_env_setting() == 1)
+      fail("s7: VX_TP_PUSH_PACK and VX_TP_LL8 select different packet forms over one buffer; enable only one");
     s->tp_ll8 = e.dalloc<uint2>(ll8_elems, &bytes);
+    if (tp_push_pack_env_on() && !opt_host && n == 2 && (s->H % 256) == 0 &&
+        !multi::use_tp_ll8(tp_ll8_env_setting(), opt_native && !opt_host)) {
+      const size_t cnt_elems = static_cast<size_t>(kTpPushSlots) *
+                               static_cast<size_t>(s->ll8_rows_cap) *
+                               static_cast<size_t>(s->H / 256);
+      s->tp_pack_cnt = e.dalloc<uint32_t>(cnt_elems, &bytes);
+    }
     if (!opt_host && !e.tp_dense_active && n >= 2 && n <= 4 && e.D.q_heads > 0) {
       s->dcp_rows_cap = std::min(s->rows_cap, 32);
       s->dcp_q_heads = e.D.q_heads;
@@ -6309,6 +6594,7 @@ bool host_link(const gpu::Engine& to) {
 
 const char* tp_ep_send_way(const gpu::Engine& to) {
   const Stage* b = stage_of(const_cast<gpu::Engine&>(to).impl());
+  if (b && gpu::s7track::tp_push_pack_ready(const_cast<gpu::Engine&>(to).impl(), b, 1)) return "in one job with 16-byte packets";
   if (b && gpu::s7track::tp_ll16_enabled(b, 1)) return "in 16-byte packets";
   if (b && gpu::s7track::tp_ll8_enabled(b, 1)) return "in 8-byte packets";
   return "in bulk";
@@ -6534,6 +6820,13 @@ void link_tp_ep_stages(const std::vector<gpu::Engine*>& stages, bool host_mailbo
     VX_CK(cudaMemset(s->tpep_ctr, 0, total_planes * sizeof(uint32_t)));
     VX_CK(cudaMemset(s->tp_push_seen, 0, static_cast<size_t>(kTpPushSlots) * kFlagStride64 * sizeof(uint64_t)));
     VX_CK(cudaMemset(s->tp_push_ctr, 0, kTpPushSlots * sizeof(uint32_t)));
+    // Reset counters after either transport path has been selected.
+    if (s->tp_pack_cnt) {
+      const size_t cnt_elems = static_cast<size_t>(kTpPushSlots) *
+                               static_cast<size_t>(s->ll8_rows_cap) *
+                               static_cast<size_t>(s->H / 256);
+      VX_CK(cudaMemset(s->tp_pack_cnt, 0, cnt_elems * sizeof(uint32_t)));
+    }
     if (k == world - 1) VX_CK(cudaMemset(s->tp_logits_seen, 0, 8 * kFlagStride64 * sizeof(uint64_t)));
     else VX_CK(cudaMemset(s->tp_logits_ctr, 0, 8 * sizeof(uint32_t)));
   }
@@ -6572,7 +6865,7 @@ void link_tp_ep_stages(const std::vector<gpu::Engine*>& stages, bool host_mailbo
       s->h_tpep.peer_flag[p] = flag_ptrs[static_cast<size_t>(p)];
       s->h_tpep.peer_push_data[p] = push_data_ptrs[static_cast<size_t>(p)];
       s->h_tpep.peer_push_flag[p] = push_flag_ptrs[static_cast<size_t>(p)];
-      if (!host_mailbox && ll8_ptrs[static_cast<size_t>(p)] &&
+      if ((!host_mailbox || s->tp_pack_cnt) && ll8_ptrs[static_cast<size_t>(p)] &&
           (reinterpret_cast<uintptr_t>(ll8_ptrs[static_cast<size_t>(p)]) & 15u) != 0u) {
         fail("s7: peer_ll8[{}] is not 16-byte aligned", p);
       }

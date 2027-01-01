@@ -332,6 +332,7 @@ Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret
 | **`VX_TP_LL16`** | `1` | NVLink `LL16` low-latency AllReduce for `TP+EP` decode windows (`0`=legacy path). |
 | **`VX_TP_LL16_EAGER`** | `1` | Concurrent peer prefetch on `WORLD=4` `SS4` (`0`=disable). |
 | **`VX_TP_PUSH_SPLIT`** | `1` | Two cards on a direct link (default `1` splits into move/add jobs; `0` = one job covers everything). The switch acts only while rows go in one bulk push (`VX_TP_LL8=0`, or on a PCIe direct link using bulk push); while rows go in small packets (LL8, default over NVLink) it does nothing. |
+| **`VX_TP_PUSH_PACK`** | `0` | Two cards on a direct link (`0`=the old road, `1`=one job swaps and adds the lane parts, both swaps of a layer, in 16-byte packets that carry whole FP32 numbers). On a PCIe pair `VX_TP_LL8` needs no value; over NVLink it must be `0`; `1` rejects the load. |
 
 ### 4.6 Offloading, Dynamic Budget Planner & Storage
 

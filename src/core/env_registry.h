@@ -44,6 +44,7 @@ inline constexpr auto kPublicEnvVars = std::to_array<PublicEnvVar>({
     {"VX_TP_LL16", "1", "parallel", "NVLink LL16 low-latency allreduce for TP+EP decode windows (0 falls back to legacy path)."},
     {"VX_TP_LL16_EAGER", "1", "parallel", "Concurrent peer prefetch in NVLink WORLD=4 LL16 SS4 AllReduce (0 disables)."},
     {"VX_TP_PUSH_SPLIT", "1", "parallel", "Two cards on a direct link (default 1 = split into move/add jobs; 0 = one job covers everything). Works when rows go in one bulk push."},
+    {"VX_TP_PUSH_PACK", "0", "parallel", "Two cards on a direct link (0 = the old road, 1 = one job swaps and adds the lane parts, both swaps of a layer, in 16-byte packets of whole FP32 numbers; needs 8-byte packets off, VX_TP_LL8=1 refuses the load)."},
     {"VX_L2_PERSIST", "0", "ampere", "Opt-in L2 cache persistence window on sm_80+ GPUs (0 disables)."},
     {"VX_L2_PERSIST_MB", "", "ampere", "Optional cap in MiB on sm_80+ L2 cache persistence window."},
     {"VX_FITQ_IMMA", "1", "ampere", "FITQ-128 HC3 INT8 Tensor Core (mma.m16n8k32) dispatch on sm_80+ (0=dp4a, 1=auto, 2=force)."},

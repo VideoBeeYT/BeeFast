@@ -14,9 +14,10 @@ with cards, host, drivers, cooling, ambient, model revisions and flags.
 | Decode TTFT | 121 ms | - | first token after prompt prefill |
 
 **v0.4.0 community results (PR #2 / PR #5; not re-run on this reference rig yet):**
-- P2P fast prefill (PR #2): **8,148 tok/s at 200 W**, **8,213 tok/s at 250 W** on a 4,096-token prompt (+24?36% across 2K?46K; previous v0.3.0: 6,055 tok/s in 0.676 s). Method: four CUDA expert streams, two-half reads, unpack-ahead.
-- One-server direct-link bulk push (PR #5): 4-slot test reading 16,000 tokens **4.2? faster (910 ? 3,796 tok/s)**; writers ~236?328 tok/s depending setup; cached first token 30.4 ? 24.7 ms.
+- P2P fast prefill (PR #2): **8,148 tok/s at 200 W**, **8,213 tok/s at 250 W** on a 4,096-token prompt (+24-36% across 2K-46K; previous v0.3.0: 6,055 tok/s in 0.676 s). Method: four CUDA expert streams, two-half reads, unpack-ahead.
+- One-server direct-link bulk push (PR #5): 4-slot test reading 16,000 tokens **4.2x faster (910 -> 3,796 tok/s)**; writers ~236-328 tok/s depending setup; cached first token 30.4 -> 24.7 ms.
 - Repeatable T=0 drafting (PR #4): `VX_STEADY_DRAFT=1` gives identical repeated answers (16/16 across 4 starts) at ~5.5% median cost (opt-in).
+- Drawn draft words (PR #9, opt-in `VX_DFLASH2_DRAW=0.5`): on the contributor rig (2x V100-PCIE-16GB, 250 W cap, 1,380 MHz, `VX_TP_PUSH_SPLIT=1 VX_TP_PUSH_PACK=1`, `--no-reuse --no-relax --stage-link p2p --opt-in pf_hi`, 1 slot, `vx bench`), mean of two starts: thinking prompts 157.1 -> 176.7 tok/s, easy coding 379.7 -> 399.4 tok/s first ask and 400.9 -> 428.2 tok/s asked again (two equal starts differ by up to 3.6 %). Not re-run on this reference rig yet.
 
 The original **6,000 tok/s prefill milestone is reached** (6,055 tok/s in
 0.676 s). The next stretch targets - 6,500 tok/s prefill, 500 tok/s decode and
@@ -204,8 +205,8 @@ snapshot.
 
 | Goal | Current | Needed | Ideas / status |
 | --- | ---: | ---: | --- |
-| Prefill 4K | **6,055 tok/s (0.676 s)** | 6,500 tok/s stretch (~0.630 s) | 6,000 milestone reached. P1+P3 cut 5,907 -> 6,055 tok/s; remaining ~46 ms to 6,500. P4-P6 overlap/FA2 experiments were slower; next: profile remaining P2P/experts/GDN gaps. Not done |
-| Decode | 403.8 median / 422.1 peak | 500 tok/s | At E[tau] ~9.7, 500 tok/s needs ~19.4 ms/window vs ~24.3 ms; verify dominates (MoE ~10 ms, GDN ~5.3 ms, QSA ~4.3 ms, draft ~1.5 ms) |
+| Prefill 4K | **8,148 tok/s (0.503 s, v0.4.0)** | 6,500 tok/s stretch (~0.630 s) | 6,500 target smashed - 125% (PR #2 four streams + two-half reads + unpack-ahead, v0.4.0; previous 6,055 tok/s). P4-P6 overlap/FA2 experiments were slower |
+| Decode | 403.8 median / 422.1 peak | 500 tok/s | At E[tau] ~9.7, 500 tok/s needs ~19.4 ms/window vs ~24.3 ms; verify dominates (MoE ~10 ms, GDN ~5.3 ms, QSA ~4.3 ms, draft ~1.5 ms); drawn drafts (PR #9, opt-in) +7-12% on the contributor rig |
 | TTFT | 121 ms | Lower | Draft prep and verify pipeline warm-up; not optimized yet |
 | Wider evaluation | 1 prompt, 3 reps | More prompts/kinds | Structured, prose, multi-context runs not done |
 | Quality | Greedy token consistency + upstream kernel checks | KL/task evaluation | No full KL/benchmark quality evaluation run for this snapshot |

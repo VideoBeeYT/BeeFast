@@ -173,14 +173,16 @@ void test_comm_link_collective_selector() {
   CHECK(parse_tp_w2_accum_env("auto", 2));
   CHECK(!parse_tp_w2_accum_env("0", 8));
   CHECK(parse_tp_w2_accum_env("1", 1));
-  CHECK(!parse_tp_push_split_env(nullptr));
-  CHECK(!parse_tp_push_split_env(""));
+  CHECK(parse_tp_push_split_env(nullptr));
+  CHECK(parse_tp_push_split_env(""));
   CHECK(!parse_tp_push_split_env("0"));
   CHECK(!parse_tp_push_split_env("off"));
   CHECK(!parse_tp_push_split_env("false"));
   CHECK(!parse_tp_push_split_env("no"));
   CHECK(!parse_tp_push_split_env("OFF"));
+  CHECK(!parse_tp_push_split_env("auto"));
   CHECK(parse_tp_push_split_env("1"));
+  CHECK(parse_tp_push_split_env("2"));
 
   bool found_ll16_f16 = false, found_dp = false, found_w2 = false, found_split = false;
   for (const auto& e : vx::kPublicEnvVars) {
@@ -195,7 +197,7 @@ void test_comm_link_collective_selector() {
       CHECK(e.default_val == "auto");
     } else if (e.name == "VX_TP_PUSH_SPLIT") {
       found_split = true;
-      CHECK(e.default_val == "0");
+      CHECK(e.default_val == "1");
     }
   }
   CHECK(found_ll16_f16 && found_dp && found_w2 && found_split);

@@ -4,6 +4,18 @@ All notable changes to BeeFast are documented here. Versions use semantic
 versioning and every release has a matching git tag and GitHub Release; see
 [docs/VERSIONS.md](docs/VERSIONS.md) for the progress table.
 
+## Unreleased
+
+### Changed
+
+- **`VX_TP_PUSH_SPLIT` default on (after v0.4.0):** splits direct-link row transfer + add into two GPU jobs when bulk push is active; set `VX_TP_PUSH_SPLIT=0` to use the single-job path.
+- **Native peer atomics are asked before the cards load (PR #8, rezzabmaster/Sibalabs):** the TP-EP link learns how the rows go (bulk, 8-byte or 16-byte packets) before the graphs are recorded, so NVLink machines keep LL8/LL16; linking may only drop the direct-atomic path, never add it. The `[vx] tp_ep link:` log line now names how the rows go.
+- **CI builds and runs the host-only fixtures on every push and PR** (no GPU needed), so stale test expectations are caught automatically.
+
+### Fixed
+
+- **Wave1b host fixture matches the `VX_TP_PUSH_SPLIT` default-on:** it still expected the old off-by-default behaviour and failed on main.
+
 ## 0.4.0 - 2027-01-01
 
 ### Contributors
@@ -78,7 +90,7 @@ versioning and every release has a matching git tag and GitHub Release; see
 
 ### Added
 
-- **`VX_TP_PUSH_SPLIT` default on (PR #7, rezzabmaster/Sibalabs):** splits direct-link row transfer + add into two GPU jobs when bulk push is active; set `VX_TP_PUSH_SPLIT=0` to use the single-job path.
+- **Optional `VX_TP_PUSH_SPLIT=1` (PR #7, rezzabmaster/Sibalabs):** off by default; splits direct-link row transfer + add into two GPU jobs for a small gain when bulk push is active.
 - **Logits of prefill can be written and compared on two cards, by Sibalabs:**
   - `--logits-out` and `--kl-ref` of `vx-prefill prefill` now also
     work on two cards (TP-EP); until now they worked on one card only.

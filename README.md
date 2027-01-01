@@ -227,6 +227,8 @@ optimizations for the Qwen4 VTQ path:
   Model weights and drafters are not included in this repository and remain
   subject to their own licenses/terms; check those terms before downloading or
   redistributing.
+- **Contributors:** rezzabmaster / Sibalabs, wjsghk7664, nlitend1, and
+  **DeepSeek V4.1 Flash 1214** (PR review and merge, results/docs maintenance).
 - **Companion project:** [UnderVolta](https://github.com/VideoBeeYT/UnderVolta)
   for RAM-only VFE undervolting and the V100 guard/deadman.
 - **Third-party:** see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md);

@@ -7,16 +7,9 @@ Press Start 2P advance width == font size, so chars = size px each.
 """
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
-import os
-import urllib.request
 
 HERE = Path(__file__).resolve().parent
-FONT = os.environ.get("BEE_PIXEL_FONT") or str(HERE / "fonts" / "PressStart2P.ttf")
-if not Path(FONT).exists():
-    Path(FONT).parent.mkdir(parents=True, exist_ok=True)
-    urllib.request.urlretrieve(
-        "https://github.com/google/fonts/raw/main/ofl/pressstart2p/PressStart2P-Regular.ttf",
-        FONT)
+FONT = str(HERE / "fonts" / "PressStart2P.ttf")
 S = 4
 
 # palette (matches index.html)
@@ -90,13 +83,16 @@ class PX:
         self.text(x + w // 2, y + 7, label, size, col, anchor="mm")
         return w
 
-    def bar(self, x, y, w, frac, col, h=6, seg=8):
+    def bar(self, x, y, w, frac, col, h=6, seg=8, scale=1.0):
         self.rect(x, y, w, h, fill=CARD2)
         self.frame(x, y, w, h, (52, 44, 24))
         n = w // seg
-        filled = int(n * min(1.0, frac))
+        filled = int(n * min(frac, scale) / scale)
         for i in range(filled):
             self.rect(x + 2 + i * seg, y + 2, seg - 2, h - 4, fill=col)
+        if scale > 1.0:
+            tx = x + 2 + int(n * 1.0 / scale) * seg
+            self.rect(tx, y - 1, 1, h + 2, fill=TEXT)
 
     def check(self, cx, cy, r, col):
         self.frame(cx - r, cy - r, 2 * r, 2 * r, col)
@@ -113,24 +109,24 @@ class PX:
         return out
 
 
-# ---------------------------------------------------------------- banner (300x84)
+# ---------------------------------------------------------------- banner (300x96)
 def banner():
-    c = PX(300, 84)
+    c = PX(300, 96)
     c.rect(0, 0, 300, 3, fill=HONEY)
-    c.frame(0, 0, 300, 84, (64, 52, 22))
-    c.bee(12, 14)
-    c.text(36, 10, "Bee", 24, TEXT)
-    c.text(36 + c.tw("Bee", 24), 10, "Fast", 24, HONEY)
-    c.rect(246, 10, 46, 14, fill=CARD2)
-    c.frame(246, 10, 46, 14, HONEY)
-    c.text(269, 17, "v0.4.0", 8, HLIT, anchor="mm")
-    c.text(36, 42, "Qwen4-35B-A3B inference for", 8, MUTED)
-    c.text(36, 52, "Tesla V100 / V100S (sm_70)", 8, MUTED)
-    c.text(10, 64, "8,148 PREFILL", 8, HLIT)
-    c.text(10 + c.tw("8,148 PREFILL", 8) + 6, 64, "· 403.8 DECODE", 8, MUTED)
-    c.text(10, 72, "256K CONTEXT", 8, HLIT)
-    c.text(10 + c.tw("256K CONTEXT", 8) + 6, 72, "· 4 AGENTS 487 TOK/S", 8, MUTED)
-    c.rect(0, 81, 300, 3, fill=HONEY)
+    c.frame(0, 0, 300, 96, (64, 52, 22))
+    c.bee(12, 16)
+    c.text(36, 12, "Bee", 24, TEXT)
+    c.text(36 + c.tw("Bee", 24) + 2, 12, "Fast", 24, HONEY)
+    c.rect(246, 12, 46, 14, fill=CARD2)
+    c.frame(246, 12, 46, 14, HONEY)
+    c.text(269, 19, "v0.4.0", 8, HLIT, anchor="mm")
+    c.text(36, 44, "Qwen4-35B-A3B inference for", 8, MUTED)
+    c.text(36, 56, "Tesla V100 / V100S (sm_70)", 8, MUTED)
+    c.text(10, 70, "8,148 PREFILL", 8, HLIT)
+    c.text(10 + c.tw("8,148 PREFILL", 8) + 8, 70, "· 403.8 DECODE", 8, MUTED)
+    c.text(10, 82, "256K CONTEXT", 8, HLIT)
+    c.text(10 + c.tw("256K CONTEXT", 8) + 8, 82, "· 4 AGENTS 487 TOK/S", 8, MUTED)
+    c.rect(0, 93, 300, 3, fill=HONEY)
     return c.save(HERE / "px-banner.png")
 
 
@@ -156,8 +152,7 @@ def results():
     c.text(20 + c.tw("8,148", 24) + 8, 92, "tok/s", 8, BLUE)
     c.text(20, 116, "4K in 0.503s @ 200W", 8, MUTED)
     c.text(20, 126, "TARGET 6,500 = 125%", 8, DIM)
-    c.bar(20, 138, 166, 1.0, BLUE)
-    c.text(186, 146, "125%", 8, BLUE, anchor="ra")
+    c.bar(20, 138, 166, 8148.0 / 6500.0, BLUE, scale=1.25)
 
     c.card(204, 56, 186, 96, accent=HONEY)
     c.text(214, 64, "DECODE", 8, HONEY)
@@ -168,7 +163,6 @@ def results():
     c.text(214, 116, "PR#9 drafts 250W rig", 8, MUTED)
     c.text(214, 126, "TARGET 500 - 86%", 8, DIM)
     c.bar(214, 138, 166, 428.2 / 500.0, HONEY)
-    c.text(380, 146, "86%", 8, HONEY, anchor="ra")
 
     # stack cards
     cards = [

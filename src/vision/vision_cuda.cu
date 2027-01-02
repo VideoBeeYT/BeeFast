@@ -1005,7 +1005,7 @@ static bool vis_prepare_resident(VisionGpuState& S, const VisionCudaRequest& req
     vis_f32_to_f16_kernel<<<grid, 256, 0, S.st>>>(static_cast<const float*>(tmp),
                                                   reinterpret_cast<__half*>(res + L.patch_w0), n_el);
     if (has_w1) {
-      vis_f32_to_f16_kernel<<<grid, 256, 0, S.st>>>(static_cast<const float*>(static_cast<uint8_t*>(tmp) + patch_raw_one),
+      vis_f32_to_f16_kernel<<<grid, 256, 0, S.st>>>(reinterpret_cast<const float*>(static_cast<uint8_t*>(tmp) + patch_raw_one),
                                                     reinterpret_cast<__half*>(res + L.patch_w1), n_el);
     }
   }

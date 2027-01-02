@@ -2688,7 +2688,19 @@ struct Engine::Impl {
           upfront_single = false;
           vram_cap_required_total = D.max_pages;
         } else if (kv_ram_env_on && env_ram_pages == 0 && cfg.card.vram > 0 && kv_only_page_bytes > 0 && D.max_pages > 64) {
-          const uint64_t model_tot_b = mb.bytes.dense + mb.bytes.routed_expert;
+          // Size the offload test from this rank's share of the model: a layer slice in PP, the
+          // TP/EP slice of routed experts, and dense weights only when TP-dense shards them
+          // (VX_TP_DENSE=0 or odd head counts keep dense whole on each card).
+          const int n_lay = mb.hp.n_layer > 0 ? mb.hp.n_layer : 48;
+          const int st_b = cfg.layer_begin > 0 ? cfg.layer_begin : 0;
+          const int st_e = (cfg.layer_end > 0 && cfg.layer_end <= n_lay) ? cfg.layer_end : n_lay;
+          const double stage_frac = static_cast<double>(std::max(1, st_e - st_b)) / static_cast<double>(n_lay);
+          const uint64_t ranks = static_cast<uint64_t>(std::max(1, cfg.ep_world));
+          const uint64_t dense_b = static_cast<uint64_t>(static_cast<double>(mb.bytes.dense) * stage_frac) /
+                                   (tp_dense_active ? ranks : 1u);
+          const uint64_t expert_b =
+              static_cast<uint64_t>(static_cast<double>(mb.bytes.routed_expert) * stage_frac) / ranks;
+          const uint64_t model_tot_b = dense_b + expert_b;
           const uint64_t full_kv_b = static_cast<uint64_t>(D.max_pages) * kv_only_page_bytes;
           if (model_tot_b > static_cast<uint64_t>(0.85 * static_cast<double>(cfg.card.vram)) &&
               full_kv_b > static_cast<uint64_t>(0.06 * static_cast<double>(cfg.card.vram))) {

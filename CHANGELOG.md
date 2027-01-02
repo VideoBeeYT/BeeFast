@@ -4,6 +4,17 @@ All notable changes to BeeFast are documented here. Versions use semantic
 versioning and every release has a matching git tag and GitHub Release; see
 [docs/VERSIONS.md](docs/VERSIONS.md) for the progress table.
 
+## Unreleased
+
+### Fixed
+
+- **256K K/V no longer spills to host RAM on TP-EP cards with free VRAM:**
+  the R=1 automatic `KvTier::Ram` cap compared the whole-model weight
+  total with one card's VRAM, so every TP-EP card looked like an offload
+  card. It now compares that rank's share (layer slice, routed experts
+  over `ep_world`, and dense over `ep_world` only when TP-dense shards
+  it). `--kv-ram=0` is no longer needed to keep 256K K/V in VRAM.
+
 ## 0.5.0 - 2027-01-02
 
 ### Added

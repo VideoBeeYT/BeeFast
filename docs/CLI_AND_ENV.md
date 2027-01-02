@@ -317,6 +317,11 @@ Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret
 | **`VX_VISION_CACHE_ENTRIES`** | `16` | SHA-256 LRU vision embedding cache capacity (`0` disables, max `256`). |
 | **`VX_VISION_LAZY`** | `1` | Load embedded FITQ 1.0 vision encoder weights lazily on first image request (`1`=`0 B` on text-only; `0`=eager). |
 | **`VX_VISION_QUANT`** | `int8` | Host linear weight precision for Mistral 5 / Pixtral Vision (`int8` saves 52% RAM, `q4` saves 72% RAM, `fp16` exact). |
+| **`VX_VISION_WEIGHTS`** | `auto` | Qwen4 CUDA vision weight residency: `auto` (resident if free VRAM allows, else stream), `stream` (zero permanent weight VRAM), `resident` (FP16 cache). |
+| **`VX_VISION_DEVICE`** | *(stage 0)* | Override CUDA device index for Qwen4 vision encoding. |
+| **`VX_VISION_GELU`** | `auto` | Qwen4 vision GELU flavour: `auto` (FFN `clip.use_gelu` tanh, merger erf), `tanh`, or `erf`. |
+| **`VX_VISION_CPU_FALLBACK`** | `0` | Fall back to slow CPU encoding when raw CUDA vision encoding fails (`0` returns an explicit error). |
+| **`VX_VISION_TIMING`** | `0` | Log per-image CUDA vision encoding milliseconds when set to `1`. |
 
 ### 4.5 Multi-GPU Parallelism & Interconnect
 

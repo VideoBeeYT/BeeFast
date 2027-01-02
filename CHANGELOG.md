@@ -8,10 +8,28 @@ versioning and every release has a matching git tag and GitHub Release; see
 
 ### Added
 
-- **Self-healing serve service docs:** `docs/QUICKSTART.md` now shows a
-  systemd unit/drop-in for the inference server with `Restart=on-failure`,
-  `RestartSec=10` and `OOMScoreAdjust=-500`, so an OOM kill on a tight-memory
-  host no longer leaves the server down and returning 502s.
+- **Fast high-fidelity Qwen4 vision (CUDA mmproj streaming/resident):**
+  - The Qwen4-only build now compiles `src/vision/vision_cuda.cu`. For
+    standalone Qwen4 `mmproj` GGUF files (e.g. BF16/F32 `mmproj-BF16.gguf`),
+    weights stay in the read-only mmap and are read directly (no ~0.9 GB host
+    heap copy). A persistent per-device state pools the scratch workspace,
+    pinned 2x16 MiB write-combined feeder, stream and cuBLAS handle.
+  - `VX_VISION_WEIGHTS=auto|stream|resident`: `auto` keeps a converted FP16
+    weight cache in VRAM when free VRAM allows, otherwise streams each layer
+    twice-buffered through the pinned feeder (zero permanent weight VRAM;
+    ~74 ms H2D at 1024 tokens hidden behind compute). `VX_VISION_DEVICE`,
+    `VX_VISION_GELU=auto|tanh|erf`, `VX_VISION_CPU_FALLBACK` and
+    `VX_VISION_TIMING` are also available.
+  - Quality: BF16 linear weights use FP16 Tensor Core GEMMs with FP32
+    accumulation; all norms, biases, position embeddings and attention stay
+    FP32. The two still-image patch-conv weights (`v.patch_embd.weight` and
+    `.1`) now run as two separate FP16 GEMMs added in FP32 instead of
+    pre-summing and rounding once. The planner reserves VRAM dynamically from
+    `--vision-max-tokens` and weight mode instead of a fixed 256 MiB.
+  - Self-healing serve service docs: `docs/QUICKSTART.md` now shows a
+    systemd unit/drop-in for the inference server with `Restart=on-failure`,
+    `RestartSec=10` and `OOMScoreAdjust=-500`, so an OOM kill on a tight-memory
+    host no longer leaves the server down and returning 502s.
 
 ### Changed
 

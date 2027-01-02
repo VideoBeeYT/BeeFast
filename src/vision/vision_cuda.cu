@@ -1,17 +1,20 @@
 // CUDA-accelerated Qwen4 / Qwen3-VL ViT vision encoder.
-// Streams ViT layer weights block-by-block through a compact device scratch buffer (<85 MB peak VRAM)
-// using cuBLAS Tensor Core FP16->FP32 GEMMs (with pure-CUDA GEMM fallback when libcublas is absent)
-// and O(N)-memory tiled online-softmax FlashAttention, so even 8 GB GPUs running Qwen4-35B-A3B never OOM.
+// Qwen4 raw-mmproj path streams BF16/F32 mmap weights through a two-slot pinned feeder or keeps a
+// converted FP16 resident cache, using cuBLAS Tensor Core FP16->FP32 GEMMs (with pure-CUDA GEMM
+// fallback when libcublas is absent) and O(N)-memory tiled online-softmax FlashAttention.
+// Other architectures (Gemma4 / Mistral5) keep the legacy per-call scratch implementation.
 #include "vision/vision_cuda.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <string>
 
@@ -598,7 +601,800 @@ struct DevBuf {
   T* as() const { return static_cast<T*>(ptr); }
 };
 
+// ---- Phase 2: Neo-style raw mmap streaming / resident GPU cache for Qwen4VL vision --------------------------------
+
+inline size_t vis_up256(size_t n) { return (n + 255u) & ~static_cast<size_t>(255u); }
+
+__device__ __forceinline__ unsigned short vis_bf16_bits_to_f16(unsigned short b) {
+  const float f = __uint_as_float(static_cast<unsigned>(b) << 16);
+  union { __half h; unsigned short u; } cvt;
+  cvt.h = __float2half_rn(f);
+  return cvt.u;
+}
+
+__global__ void vis_bf16_to_f16_inplace_kernel(unsigned short* __restrict__ p, size_t n) {
+  const size_t stride = static_cast<size_t>(gridDim.x) * static_cast<size_t>(blockDim.x);
+  for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+    p[i] = vis_bf16_bits_to_f16(p[i]);
+  }
+}
+
+__global__ void vis_add_bias_pos2_kernel(float* __restrict__ x,
+                                         const float* __restrict__ extra,
+                                         const float* __restrict__ bias,
+                                         const float* __restrict__ pos,
+                                         int N, int H) {
+  const int r = blockIdx.x;
+  const int c = blockIdx.y * blockDim.x + threadIdx.x;
+  if (r < N && c < H) {
+    const size_t idx = static_cast<size_t>(r) * static_cast<size_t>(H) + static_cast<size_t>(c);
+    float v = x[idx];
+    if (extra) v += extra[idx];
+    if (bias) v += bias[c];
+    if (pos) v += pos[idx];
+    x[idx] = v;
+  }
+}
+
+struct VisLayerLayout {
+  size_t ln1_w = 0, ln1_b = 0, qkv_b = 0, out_b = 0, ln2_w = 0, ln2_b = 0, up_b = 0, dn_b = 0;
+  size_t qkv_w = 0, out_w = 0, up_w = 0, dn_w = 0;
+  size_t total = 0;
+};
+
+static VisLayerLayout vis_make_layer_layout(int H, int FF) {
+  VisLayerLayout L;
+  size_t o = 0;
+  auto add = [&](size_t bytes) -> size_t { const size_t r = o; o += vis_up256(bytes); return r; };
+  L.ln1_w = add(static_cast<size_t>(H) * 4);
+  L.ln1_b = add(static_cast<size_t>(H) * 4);
+  L.qkv_b = add(static_cast<size_t>(3) * H * 4);
+  L.out_b = add(static_cast<size_t>(H) * 4);
+  L.ln2_w = add(static_cast<size_t>(H) * 4);
+  L.ln2_b = add(static_cast<size_t>(H) * 4);
+  L.up_b = add(static_cast<size_t>(FF) * 4);
+  L.dn_b = add(static_cast<size_t>(H) * 4);
+  L.qkv_w = add(static_cast<size_t>(3) * H * H * 2);
+  L.out_w = add(static_cast<size_t>(H) * H * 2);
+  L.up_w = add(static_cast<size_t>(FF) * H * 2);
+  L.dn_w = add(static_cast<size_t>(H) * FF * 2);
+  L.total = o;
+  return L;
+}
+
+struct VisLinearSlotLayout {
+  size_t w = 0, b = 0, total = 0;
+};
+
+static VisLinearSlotLayout vis_make_linear_layout(size_t M, size_t K) {
+  VisLinearSlotLayout L;
+  L.w = 0;
+  L.b = vis_up256(M * K * 2);
+  L.total = L.b + vis_up256(M * 4);
+  return L;
+}
+
+struct VisResidentLayout {
+  size_t patch_w0 = 0, patch_w1 = 0;
+  size_t layers_base = 0;
+  size_t mm0_w = 0, mm0_b = 0, mm2_w = 0, mm2_b = 0;
+  size_t total = 0;
+  VisLayerLayout layer;
+};
+
+static VisResidentLayout vis_make_resident_layout(int H, int n_layer, size_t PD, size_t MD, size_t OD,
+                                                  bool has_w1, const VisLayerLayout& layer) {
+  VisResidentLayout L;
+  L.layer = layer;
+  size_t o = 0;
+  auto add = [&](size_t bytes) -> size_t { const size_t r = o; o += vis_up256(bytes); return r; };
+  L.patch_w0 = add(static_cast<size_t>(H) * PD * 2);
+  L.patch_w1 = has_w1 ? add(static_cast<size_t>(H) * PD * 2) : L.patch_w0;
+  L.layers_base = o;
+  o += layer.total * static_cast<size_t>(std::max(0, n_layer));
+  L.mm0_w = add(MD * MD * 2);
+  L.mm0_b = add(MD * 4);
+  L.mm2_w = add(OD * MD * 2);
+  L.mm2_b = add(OD * 4);
+  L.total = o;
+  return L;
+}
+
+struct VisPinnedFeeder {
+  static constexpr size_t kHalf = 16ull << 20;
+  uint8_t* pin = nullptr;
+  cudaStream_t copy_stream = nullptr;
+  cudaEvent_t copied[2] = {nullptr, nullptr};
+  bool recorded[2] = {false, false};
+  int at = 0;
+  bool open_ok = false;
+
+  bool open(std::string* err) {
+    if (open_ok) return true;
+    cudaError_t e = cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking);
+    if (e != cudaSuccess) { if (err) *err = std::string("vision raw: copy stream failed: ") + cudaGetErrorString(e); return false; }
+    for (auto& ev : copied) {
+      e = cudaEventCreateWithFlags(&ev, cudaEventDisableTiming);
+      if (e != cudaSuccess) { if (err) *err = std::string("vision raw: feeder event failed: ") + cudaGetErrorString(e); return false; }
+    }
+    e = cudaHostAlloc(reinterpret_cast<void**>(&pin), 2 * kHalf,
+                      cudaHostAllocWriteCombined | cudaHostAllocPortable);
+    if (e != cudaSuccess) {
+      e = cudaHostAlloc(reinterpret_cast<void**>(&pin), 2 * kHalf, cudaHostAllocPortable);
+      if (e != cudaSuccess) { if (err) *err = std::string("vision raw: pinned feeder alloc failed: ") + cudaGetErrorString(e); return false; }
+    }
+    open_ok = true;
+    return true;
+  }
+
+  bool send(void* dst, const void* src, size_t n, std::string* err) {
+    if (n == 0) return true;
+    for (size_t o = 0; o < n; o += kHalf) {
+      const size_t k = std::min(kHalf, n - o);
+      if (recorded[at]) {
+        cudaError_t e = cudaEventSynchronize(copied[at]);
+        if (e != cudaSuccess) { if (err) *err = std::string("vision raw: feeder wait failed: ") + cudaGetErrorString(e); return false; }
+      }
+      std::memcpy(pin + static_cast<size_t>(at) * kHalf, static_cast<const uint8_t*>(src) + o, k);
+      cudaError_t e = cudaMemcpyAsync(static_cast<uint8_t*>(dst) + o, pin + static_cast<size_t>(at) * kHalf, k,
+                                      cudaMemcpyHostToDevice, copy_stream);
+      if (e != cudaSuccess) { if (err) *err = std::string("vision raw: H2D failed: ") + cudaGetErrorString(e); return false; }
+      e = cudaEventRecord(copied[at], copy_stream);
+      if (e != cudaSuccess) { if (err) *err = std::string("vision raw: feeder record failed: ") + cudaGetErrorString(e); return false; }
+      recorded[at] = true;
+      at ^= 1;
+    }
+    return true;
+  }
+};
+
+struct VisionGpuState {
+  bool initialized = false;
+  int dev = -1;
+  cudaStream_t st = nullptr;
+  VisCublas::Handle cublas = nullptr;
+  VisPinnedFeeder feeder;
+  cudaEvent_t slot_ready[2] = {nullptr, nullptr};
+  cudaEvent_t slot_done[2] = {nullptr, nullptr};
+  cudaEvent_t ev_prep_ready = nullptr;
+  cudaEvent_t ev_patch_done = nullptr;
+  cudaEvent_t ev_res_ready = nullptr;
+
+  // Workspace pool (activations).
+  void* ws_raw = nullptr;
+  size_t ws_bytes = 0;
+  int ws_cap_p = 0, ws_cap_m = 0;
+  int ws_H = 0, ws_FF = 0, ws_MD = 0, ws_OD = 0, ws_PD = 0, ws_dhead = 0;
+  float* ws_x = nullptr;
+  float* ws_aux = nullptr;
+  float* ws_wide = nullptr;
+  __half* ws_in = nullptr;
+  float* ws_b = nullptr;
+  float* ws_ln_w = nullptr;
+  float* ws_ln_b = nullptr;
+  float* ws_cos = nullptr;
+  float* ws_sin = nullptr;
+
+  // Stream-mode weight slots.
+  uint8_t* w_slot[2] = {nullptr, nullptr};
+  size_t w_slot_bytes = 0;
+
+  // Resident FP16 cache.
+  uint8_t* w_res = nullptr;
+  size_t w_res_bytes = 0;
+  bool resident_ready = false;
+  int res_H = 0, res_FF = 0, res_nlayer = 0, res_PD = 0, res_MD = 0, res_OD = 0;
+  bool res_has_w1 = false;
+  const void* res_key_mm0 = nullptr;
+  const void* res_key_layers = nullptr;
+  const void* res_key_patch = nullptr;
+
+  int last_mode = -1;
+  bool logged_once = false;
+  std::mutex mu;
+};
+
+static VisionGpuState g_vision_gpu_states[32];
+
+static VisionGpuState& vision_gpu_state_for(int dev) {
+  if (dev < 0) dev = 0;
+  if (dev >= 32) dev = 31;
+  return g_vision_gpu_states[dev];
+}
+
+static bool vis_raw_same(const VisionRawTensor& a, const VisionRawTensor& b) {
+  return a.data == b.data && a.type == b.type && a.n == b.n;
+}
+
+static bool vis_state_init(VisionGpuState& S, int dev, std::string* err) {
+  if (S.initialized) return true;
+  cudaError_t e = cudaStreamCreateWithFlags(&S.st, cudaStreamNonBlocking);
+  if (e != cudaSuccess) { if (err) *err = std::string("vision raw: stream create failed: ") + cudaGetErrorString(e); return false; }
+  auto mk = [&](cudaEvent_t& ev) -> bool {
+    e = cudaEventCreateWithFlags(&ev, cudaEventDisableTiming);
+    if (e != cudaSuccess) { if (err) *err = std::string("vision raw: event create failed: ") + cudaGetErrorString(e); return false; }
+    return true;
+  };
+  if (!mk(S.slot_ready[0]) || !mk(S.slot_ready[1]) || !mk(S.slot_done[0]) || !mk(S.slot_done[1]) ||
+      !mk(S.ev_prep_ready) || !mk(S.ev_patch_done) || !mk(S.ev_res_ready)) {
+    return false;
+  }
+  if (!S.feeder.open(err)) return false;
+  auto& api = vis_cublas();
+  if (api.load() && api.create_fn) {
+    VisCublas::Handle h = nullptr;
+    if (api.create_fn(&h) == 0) {
+      api.set_stream_fn(h, S.st);
+      if (api.set_math_fn) api.set_math_fn(h, VisCublas::MATH_TC);
+      S.cublas = h;
+    }
+  }
+  S.dev = dev;
+  S.initialized = true;
+  return true;
+}
+
+static bool vis_resident_matches(const VisionGpuState& S, const VisionCudaRequest& req, bool has_w1) {
+  return S.resident_ready && S.res_H == req.hidden && S.res_FF == req.inter &&
+         S.res_nlayer == req.n_layer && S.res_PD == req.patch_dim && S.res_MD == req.merge_dim &&
+         S.res_OD == req.out_dim && S.res_has_w1 == has_w1 &&
+         S.res_key_mm0 == req.raw_mm0_w.data &&
+         S.res_key_layers == static_cast<const void*>(req.raw_layers) &&
+         S.res_key_patch == req.raw_patch_w0.data;
+}
+
+static bool vis_ws_ensure(VisionGpuState& S, const VisionCudaRequest& req, int cap_p, int cap_m, std::string* err) {
+  if (S.ws_raw && S.ws_cap_p >= cap_p && S.ws_cap_m >= cap_m &&
+      S.ws_H == req.hidden && S.ws_FF == req.inter && S.ws_MD == req.merge_dim &&
+      S.ws_OD == req.out_dim && S.ws_PD == req.patch_dim && S.ws_dhead == req.d_head) {
+    return true;
+  }
+  if (S.st) (void)cudaStreamSynchronize(S.st);
+  if (S.ws_raw) { (void)cudaFree(S.ws_raw); S.ws_raw = nullptr; }
+  S.ws_bytes = 0;
+  S.ws_x = S.ws_aux = S.ws_wide = S.ws_b = S.ws_ln_w = S.ws_ln_b = S.ws_cos = S.ws_sin = nullptr;
+  S.ws_in = nullptr;
+
+  const size_t H = static_cast<size_t>(req.hidden);
+  const size_t FF = static_cast<size_t>(req.inter);
+  const size_t MD = static_cast<size_t>(req.merge_dim);
+  const size_t OD = static_cast<size_t>(req.out_dim);
+  const size_t PD = static_cast<size_t>(req.patch_dim);
+  const size_t N = static_cast<size_t>(cap_p);
+  const size_t NM = static_cast<size_t>(cap_m);
+  const size_t x_elems = std::max(N * H, NM * OD);
+  const size_t wide_elems = std::max({N * size_t(3) * H, N * FF, NM * MD, NM * OD, N * PD});
+  const size_t in_elems = std::max({N * H, N * FF, N * PD, NM * MD});
+  const size_t b_elems = std::max({size_t(3) * H, FF, MD, OD});
+  const size_t rope_elems = N * static_cast<size_t>(std::max(1, req.d_head / 2));
+  const size_t total = vis_up256(x_elems * 4) * 2 + vis_up256(wide_elems * 4) + vis_up256(in_elems * 2) +
+                       vis_up256(b_elems * 4) + vis_up256(H * 4) * 2 + vis_up256(rope_elems * 4) * 2;
+  void* raw = nullptr;
+  cudaError_t e = cudaMalloc(&raw, total);
+  if (e != cudaSuccess) {
+    size_t fb = 0, tb = 0;
+    const bool hf = (cudaMemGetInfo(&fb, &tb) == cudaSuccess);
+    if (err) {
+      *err = "insufficient free VRAM for vision workspace (" + std::to_string(total) + " bytes, " +
+             (hf ? std::to_string(fb) + " bytes free" : std::string("free unknown")) + "): " + cudaGetErrorString(e);
+    }
+    return false;
+  }
+  S.ws_raw = raw;
+  S.ws_bytes = total;
+  S.ws_cap_p = cap_p;
+  S.ws_cap_m = cap_m;
+  S.ws_H = req.hidden; S.ws_FF = req.inter; S.ws_MD = req.merge_dim;
+  S.ws_OD = req.out_dim; S.ws_PD = req.patch_dim; S.ws_dhead = req.d_head;
+  size_t off = 0;
+  auto take = [&](size_t bytes) -> void* { void* p = static_cast<uint8_t*>(raw) + off; off += vis_up256(bytes); return p; };
+  S.ws_x = static_cast<float*>(take(x_elems * 4));
+  S.ws_aux = static_cast<float*>(take(x_elems * 4));
+  S.ws_wide = static_cast<float*>(take(wide_elems * 4));
+  S.ws_in = static_cast<__half*>(take(in_elems * 2));
+  S.ws_b = static_cast<float*>(take(b_elems * 4));
+  S.ws_ln_w = static_cast<float*>(take(H * 4));
+  S.ws_ln_b = static_cast<float*>(take(H * 4));
+  S.ws_cos = static_cast<float*>(take(rope_elems * 4));
+  S.ws_sin = static_cast<float*>(take(rope_elems * 4));
+  return true;
+}
+
+static bool vis_slots_ensure(VisionGpuState& S, size_t slot_bytes, std::string* err) {
+  if (S.w_slot[0] && S.w_slot[1] && S.w_slot_bytes >= slot_bytes) return true;
+  if (S.st) (void)cudaStreamSynchronize(S.st);
+  if (S.w_slot[0]) { (void)cudaFree(S.w_slot[0]); S.w_slot[0] = nullptr; }
+  if (S.w_slot[1]) { (void)cudaFree(S.w_slot[1]); S.w_slot[1] = nullptr; }
+  S.w_slot_bytes = 0;
+  cudaError_t e = cudaMalloc(&S.w_slot[0], slot_bytes);
+  if (e != cudaSuccess) {
+    if (err) *err = std::string("insufficient VRAM for vision stream slots (") + std::to_string(slot_bytes) + " bytes): " + cudaGetErrorString(e);
+    return false;
+  }
+  e = cudaMalloc(&S.w_slot[1], slot_bytes);
+  if (e != cudaSuccess) {
+    (void)cudaFree(S.w_slot[0]); S.w_slot[0] = nullptr;
+    if (err) *err = std::string("insufficient VRAM for vision stream slots (") + std::to_string(slot_bytes) + " bytes): " + cudaGetErrorString(e);
+    return false;
+  }
+  S.w_slot_bytes = slot_bytes;
+  return true;
+}
+
+static bool vis_prepare_resident(VisionGpuState& S, const VisionCudaRequest& req, const VisResidentLayout& L,
+                                 bool has_w1, std::string* err) {
+  const auto t0 = std::chrono::steady_clock::now();
+  const size_t H = static_cast<size_t>(req.hidden);
+  const size_t PD = static_cast<size_t>(req.patch_dim);
+  const size_t patch_raw_one = vis_up256(H * PD * 4);
+  const size_t patch_raw_total = patch_raw_one * (has_w1 ? 2ull : 1ull);
+
+  if (S.w_res) {
+    (void)cudaStreamSynchronize(S.st);
+    if (S.feeder.copy_stream) (void)cudaStreamSynchronize(S.feeder.copy_stream);
+    (void)cudaFree(S.w_res);
+    S.w_res = nullptr;
+    S.w_res_bytes = 0;
+    S.resident_ready = false;
+  }
+  cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&S.w_res), L.total);
+  if (e != cudaSuccess) {
+    if (err) *err = std::string("insufficient VRAM for resident vision weights (") + std::to_string(L.total) + " bytes): " + cudaGetErrorString(e);
+    return false;
+  }
+  S.w_res_bytes = L.total;
+
+  void* tmp = nullptr;
+  e = cudaMalloc(&tmp, patch_raw_total);
+  if (e != cudaSuccess) {
+    if (err) *err = std::string("insufficient VRAM for vision patch staging: ") + cudaGetErrorString(e);
+    (void)cudaFree(S.w_res); S.w_res = nullptr; S.w_res_bytes = 0;
+    return false;
+  }
+  uint8_t* res = S.w_res;
+  auto send_raw = [&](void* dst, const VisionRawTensor& t) -> bool {
+    if (!t.data) { if (err) *err = "vision raw: missing resident tensor"; return false; }
+    const size_t bytes = (t.type == 0) ? static_cast<size_t>(t.n) * 4ull
+                                       : ((t.type == 1 || t.type == 30) ? static_cast<size_t>(t.n) * 2ull : 0ull);
+    if (bytes == 0) { if (err) *err = "vision raw: unsupported tensor type in resident weights"; return false; }
+    return S.feeder.send(dst, t.data, bytes, err);
+  };
+  bool ok = true;
+  auto cleanup_fail = [&]() {
+    if (S.feeder.copy_stream) (void)cudaStreamSynchronize(S.feeder.copy_stream);
+    (void)cudaStreamSynchronize(S.st);
+    if (tmp) { (void)cudaFree(tmp); tmp = nullptr; }
+    if (S.w_res) { (void)cudaFree(S.w_res); S.w_res = nullptr; S.w_res_bytes = 0; S.resident_ready = false; }
+  };
+
+  ok = S.feeder.send(tmp, req.raw_patch_w0.data, H * PD * 4, err);
+  if (ok && has_w1) ok = S.feeder.send(static_cast<uint8_t*>(tmp) + patch_raw_one, req.raw_patch_w1.data, H * PD * 4, err);
+  for (int l = 0; ok && l < req.n_layer; ++l) {
+    const auto& rl = req.raw_layers[l];
+    uint8_t* lb = res + L.layers_base + static_cast<size_t>(l) * L.layer.total;
+    const auto& ll = L.layer;
+    ok = send_raw(lb + ll.ln1_w, rl.ln1_w) && send_raw(lb + ll.ln1_b, rl.ln1_b) &&
+         send_raw(lb + ll.qkv_b, rl.qkv_b) && send_raw(lb + ll.out_b, rl.out_b) &&
+         send_raw(lb + ll.ln2_w, rl.ln2_w) && send_raw(lb + ll.ln2_b, rl.ln2_b) &&
+         send_raw(lb + ll.up_b, rl.up_b) && send_raw(lb + ll.dn_b, rl.dn_b) &&
+         send_raw(lb + ll.qkv_w, rl.qkv_w) && send_raw(lb + ll.out_w, rl.out_w) &&
+         send_raw(lb + ll.up_w, rl.up_w) && send_raw(lb + ll.dn_w, rl.dn_w);
+  }
+  if (ok) {
+    ok = send_raw(res + L.mm0_w, req.raw_mm0_w) && send_raw(res + L.mm0_b, req.raw_mm0_b) &&
+         send_raw(res + L.mm2_w, req.raw_mm2_w) && send_raw(res + L.mm2_b, req.raw_mm2_b);
+  }
+  if (!ok) { cleanup_fail(); return false; }
+
+  e = cudaEventRecord(S.ev_res_ready, S.feeder.copy_stream);
+  if (e != cudaSuccess) { if (err) *err = std::string("vision raw: resident event failed: ") + cudaGetErrorString(e); cleanup_fail(); return false; }
+  e = cudaStreamWaitEvent(S.st, S.ev_res_ready, 0);
+  if (e != cudaSuccess) { if (err) *err = std::string("vision raw: resident wait failed: ") + cudaGetErrorString(e); cleanup_fail(); return false; }
+
+  auto convert_inplace = [&](uint8_t* base, size_t off, const VisionRawTensor& t) {
+    if (t.type == 30) {
+      const size_t n = static_cast<size_t>(t.n);
+      const unsigned grid = static_cast<unsigned>(std::min<size_t>((n + 255u) / 256u, 4096u));
+      if (grid) vis_bf16_to_f16_inplace_kernel<<<grid, 256, 0, S.st>>>(reinterpret_cast<unsigned short*>(base + off), n);
+    }
+  };
+  // Patch F32 -> F16 into resident cache.
+  {
+    const size_t n_el = H * PD;
+    const unsigned grid = static_cast<unsigned>((n_el + 255u) / 256u);
+    vis_f32_to_f16_kernel<<<grid, 256, 0, S.st>>>(static_cast<const float*>(tmp),
+                                                  reinterpret_cast<__half*>(res + L.patch_w0), n_el);
+    if (has_w1) {
+      vis_f32_to_f16_kernel<<<grid, 256, 0, S.st>>>(static_cast<const float*>(static_cast<uint8_t*>(tmp) + patch_raw_one),
+                                                    reinterpret_cast<__half*>(res + L.patch_w1), n_el);
+    }
+  }
+  for (int l = 0; l < req.n_layer; ++l) {
+    const auto& rl = req.raw_layers[l];
+    uint8_t* lb = res + L.layers_base + static_cast<size_t>(l) * L.layer.total;
+    convert_inplace(lb, L.layer.qkv_w, rl.qkv_w);
+    convert_inplace(lb, L.layer.out_w, rl.out_w);
+    convert_inplace(lb, L.layer.up_w, rl.up_w);
+    convert_inplace(lb, L.layer.dn_w, rl.dn_w);
+  }
+  convert_inplace(res, L.mm0_w, req.raw_mm0_w);
+  convert_inplace(res, L.mm2_w, req.raw_mm2_w);
+  e = cudaGetLastError();
+  if (e != cudaSuccess) { if (err) *err = std::string("vision raw: resident convert launch failed: ") + cudaGetErrorString(e); cleanup_fail(); return false; }
+  e = cudaStreamSynchronize(S.st);
+  if (e != cudaSuccess) { if (err) *err = std::string("vision raw: resident convert failed: ") + cudaGetErrorString(e); cleanup_fail(); return false; }
+  (void)cudaFree(tmp);
+  tmp = nullptr;
+
+  S.resident_ready = true;
+  S.res_H = req.hidden; S.res_FF = req.inter; S.res_nlayer = req.n_layer;
+  S.res_PD = req.patch_dim; S.res_MD = req.merge_dim; S.res_OD = req.out_dim;
+  S.res_has_w1 = has_w1;
+  S.res_key_mm0 = req.raw_mm0_w.data;
+  S.res_key_layers = static_cast<const void*>(req.raw_layers);
+  S.res_key_patch = req.raw_patch_w0.data;
+  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  std::fprintf(stderr, "[vision-cuda] resident cache ready: %.1f MiB FP16 in %.1f ms\n",
+               static_cast<double>(L.total) / 1048576.0, ms);
+  return true;
+}
+
+static bool vis_raw_forward_qwen4(const VisionCudaRequest& req, std::string* err_out) {
+  const auto t_start = std::chrono::steady_clock::now();
+  auto fail_early = [&](const std::string& msg) -> bool {
+    if (err_out) *err_out = msg;
+    (void)cudaGetLastError();
+    return false;
+  };
+  if (!req.raw_layers) return fail_early("vision raw: raw_layers is null");
+  if (req.n_patches <= 0 || req.n_merged <= 0 || req.hidden <= 0 || req.inter <= 0 || req.n_layer <= 0)
+    return fail_early("vision raw: invalid dimensions");
+  if (req.d_head > 128) return fail_early("d_head > 128 not supported by CUDA FlashAttention kernel");
+
+  int prev_dev = -1;
+  const bool had_dev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+  if (!had_dev) (void)cudaGetLastError();
+  if (cudaSetDevice(req.device) != cudaSuccess) return fail_early("cudaSetDevice failed");
+  struct DevRestore {
+    int prev; bool valid; int cur;
+    ~DevRestore() { if (valid && prev != cur) (void)cudaSetDevice(prev); }
+  } dev_guard{prev_dev, had_dev, req.device};
+
+  VisionGpuState& S = vision_gpu_state_for(req.device);
+  std::lock_guard<std::mutex> state_lk(S.mu);
+  if (!vis_state_init(S, req.device, err_out)) return false;
+  auto fail_msg = [&](const std::string& msg) -> bool {
+    if (err_out) *err_out = msg;
+    if (S.feeder.copy_stream) (void)cudaStreamSynchronize(S.feeder.copy_stream);
+    if (S.st) (void)cudaStreamSynchronize(S.st);
+    (void)cudaGetLastError();
+    return false;
+  };
+
+  const int H = req.hidden;
+  const int FF = req.inter;
+  const int NL = req.n_layer;
+  const int NH = req.n_head;
+  const int DH = req.d_head;
+  const int n_patch = req.n_patches;
+  const int n_merged = req.n_merged;
+  const size_t N = static_cast<size_t>(n_patch);
+  const size_t NM = static_cast<size_t>(n_merged);
+  const size_t MD = static_cast<size_t>(req.merge_dim);
+  const size_t OD = static_cast<size_t>(req.out_dim);
+  const size_t PD = static_cast<size_t>(req.patch_dim);
+  const bool has_w1 = !vis_raw_same(req.raw_patch_w1, req.raw_patch_w0);
+  const float attn_scale = 1.0f / std::sqrt(static_cast<float>(DH));
+  const size_t rope_w = static_cast<size_t>(std::max(1, DH / 2));
+
+  int cap_p = req.ws_max_patches > 0 ? req.ws_max_patches : req.n_patches;
+  int cap_m = req.ws_max_merged > 0 ? req.ws_max_merged : req.n_merged;
+  if (cap_p < req.n_patches) cap_p = req.n_patches;
+  if (cap_m < req.n_merged) cap_m = req.n_merged;
+  cap_m = std::max(cap_m, (cap_p + 3) / 4);
+  cap_p = std::max(cap_p, 4 * cap_m);
+  if (!vis_ws_ensure(S, req, cap_p, cap_m, err_out)) return false;
+
+  const VisLayerLayout layer_L = vis_make_layer_layout(H, FF);
+  const VisLinearSlotLayout mm0_L = vis_make_linear_layout(MD, MD);
+  const VisLinearSlotLayout mm2_L = vis_make_linear_layout(OD, MD);
+  const VisResidentLayout res_L = vis_make_resident_layout(H, NL, PD, MD, OD, has_w1, layer_L);
+  const size_t patch_raw_one = vis_up256(static_cast<size_t>(H) * PD * 4);
+  const size_t patch_f16_one = vis_up256(static_cast<size_t>(H) * PD * 2);
+  const size_t slot_bytes = std::max({layer_L.total, mm0_L.total, mm2_L.total,
+                                      patch_raw_one * (has_w1 ? size_t(2) : size_t(1)),
+                                      patch_f16_one * (has_w1 ? size_t(2) : size_t(1))});
+
+  // Choose resident vs streaming mode. Free stale allocations first so the free-VRAM
+  // check and the resident allocation see all reclaimable memory.
+  int mode = req.weights_mode;
+  if (mode < 0 || mode > 2) mode = 0;
+  const bool res_match = vis_resident_matches(S, req, has_w1);
+  bool want_resident = (mode == 2) || (mode == 0 && res_match);
+  auto free_slots = [&]() {
+    if (!S.w_slot[0] && !S.w_slot[1]) return;
+    (void)cudaStreamSynchronize(S.st);
+    if (S.feeder.copy_stream) (void)cudaStreamSynchronize(S.feeder.copy_stream);
+    if (S.w_slot[0]) (void)cudaFree(S.w_slot[0]);
+    if (S.w_slot[1]) (void)cudaFree(S.w_slot[1]);
+    S.w_slot[0] = S.w_slot[1] = nullptr;
+    S.w_slot_bytes = 0;
+  };
+  auto free_resident = [&]() {
+    if (!S.w_res) return;
+    (void)cudaStreamSynchronize(S.st);
+    if (S.feeder.copy_stream) (void)cudaStreamSynchronize(S.feeder.copy_stream);
+    (void)cudaFree(S.w_res);
+    S.w_res = nullptr;
+    S.w_res_bytes = 0;
+    S.resident_ready = false;
+  };
+  if (want_resident) {
+    free_slots();
+    if (!res_match && S.w_res) free_resident();
+  } else {
+    free_resident();
+    if (mode == 0) {
+      free_slots();
+      size_t fb = 0, tb = 0;
+      if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb >= res_L.total + (32ull << 20)) {
+        want_resident = true;
+      }
+    }
+  }
+  if (want_resident && !res_match) {
+    if (!vis_prepare_resident(S, req, res_L, has_w1, err_out)) {
+      if (mode == 2) return false;
+      want_resident = false;
+      if (err_out) err_out->clear();
+      (void)cudaGetLastError();
+    }
+  }
+  if (!want_resident && !vis_slots_ensure(S, slot_bytes, err_out)) return false;
+
+  const int mode_tag = want_resident ? 2 : 1;
+  if (!S.logged_once || S.last_mode != mode_tag) {
+    std::fprintf(stderr, "[vision-cuda] qwen4 raw mode=%s workspace=%.1f MiB resident=%.1f MiB slots=%.1f MiB\n",
+                 want_resident ? "resident" : "stream",
+                 static_cast<double>(S.ws_bytes) / 1048576.0,
+                 static_cast<double>(S.w_res_bytes) / 1048576.0,
+                 (2.0 * static_cast<double>(S.w_slot_bytes)) / 1048576.0);
+    S.last_mode = mode_tag;
+    S.logged_once = true;
+  }
+
+  auto send_raw = [&](void* dst, const VisionRawTensor& t) -> bool {
+    if (!t.data) return fail_msg("vision raw: missing tensor data");
+    const size_t bytes = (t.type == 0) ? static_cast<size_t>(t.n) * 4ull
+                                       : ((t.type == 1 || t.type == 30) ? static_cast<size_t>(t.n) * 2ull : 0ull);
+    if (bytes == 0) return fail_msg("vision raw: unsupported tensor type");
+    return S.feeder.send(dst, t.data, bytes, err_out);
+  };
+  auto send_host = [&](void* dst, const void* src, size_t bytes) -> bool {
+    if (!src || bytes == 0) return true;
+    return S.feeder.send(dst, src, bytes, err_out);
+  };
+  auto convert_linear = [&](uint8_t* base, size_t off, const VisionRawTensor& t) -> bool {
+    if (t.type == 1) return true;
+    if (t.type != 30) return fail_msg("vision raw: linear weight must be BF16 or F16");
+    const size_t n = static_cast<size_t>(t.n);
+    const unsigned grid = static_cast<unsigned>(std::min<size_t>((n + 255u) / 256u, 4096u));
+    if (grid) vis_bf16_to_f16_inplace_kernel<<<grid, 256, 0, S.st>>>(reinterpret_cast<unsigned short*>(base + off), n);
+    return true;
+  };
+  auto copy_layer_to_slot = [&](int l, uint8_t* dst) -> bool {
+    const auto& L = layer_L;
+    const auto& rl = req.raw_layers[l];
+    return send_raw(dst + L.ln1_w, rl.ln1_w) && send_raw(dst + L.ln1_b, rl.ln1_b) &&
+           send_raw(dst + L.qkv_b, rl.qkv_b) && send_raw(dst + L.out_b, rl.out_b) &&
+           send_raw(dst + L.ln2_w, rl.ln2_w) && send_raw(dst + L.ln2_b, rl.ln2_b) &&
+           send_raw(dst + L.up_b, rl.up_b) && send_raw(dst + L.dn_b, rl.dn_b) &&
+           send_raw(dst + L.qkv_w, rl.qkv_w) && send_raw(dst + L.out_w, rl.out_w) &&
+           send_raw(dst + L.up_w, rl.up_w) && send_raw(dst + L.dn_w, rl.dn_w);
+  };
+  auto issue_layer_copy = [&](int l) -> bool {
+    const int k = l & 1;
+    if (l >= 2) {
+      cudaError_t e = cudaStreamWaitEvent(S.feeder.copy_stream, S.slot_done[k], 0);
+      if (e != cudaSuccess) return fail_msg(std::string("vision raw: wait slot_done failed: ") + cudaGetErrorString(e));
+    }
+    if (!copy_layer_to_slot(l, S.w_slot[k])) return false;
+    cudaError_t e = cudaEventRecord(S.slot_ready[k], S.feeder.copy_stream);
+    if (e != cudaSuccess) return fail_msg(std::string("vision raw: record slot_ready failed: ") + cudaGetErrorString(e));
+    return true;
+  };
+
+  // ---- Prep: upload activations (+ stream patch weights) on the copy stream ----
+  if (!send_host(S.ws_wide, req.patches, N * PD * sizeof(float))) return false;
+  if (req.pos_emb && !send_host(S.ws_aux, req.pos_emb, N * static_cast<size_t>(H) * sizeof(float))) return false;
+  // (pos_emb is always present on Qwen4VL; kernel receives nullptr if absent.)
+  if (!send_host(S.ws_cos, req.rope_cos, N * rope_w * sizeof(float))) return false;
+  if (!send_host(S.ws_sin, req.rope_sin, N * rope_w * sizeof(float))) return false;
+  if (req.raw_patch_b.data && !send_raw(S.ws_b, req.raw_patch_b)) return false;
+  if (req.raw_post_ln_w.data && req.raw_post_ln_b.data) {
+    if (!send_raw(S.ws_ln_w, req.raw_post_ln_w) || !send_raw(S.ws_ln_b, req.raw_post_ln_b)) return false;
+  }
+  if (!want_resident) {
+    if (!send_raw(S.w_slot[0], req.raw_patch_w0)) return false;
+    if (has_w1 && !send_raw(S.w_slot[0] + patch_raw_one, req.raw_patch_w1)) return false;
+  }
+  cudaError_t e = cudaEventRecord(S.ev_prep_ready, S.feeder.copy_stream);
+  if (e != cudaSuccess) return fail_msg(std::string("vision raw: prep event failed: ") + cudaGetErrorString(e));
+  e = cudaStreamWaitEvent(S.st, S.ev_prep_ready, 0);
+  if (e != cudaSuccess) return fail_msg(std::string("vision raw: prep wait failed: ") + cudaGetErrorString(e));
+
+  auto& api = vis_cublas();
+
+  // ---- Patch embedding: W0 and (optional) W1 as separate FP16 GEMMs, added in FP32 ----
+  {
+    const size_t n_el = N * PD;
+    const unsigned grid = static_cast<unsigned>((n_el + 255u) / 256u);
+    vis_f32_to_f16_kernel<<<grid, 256, 0, S.st>>>(S.ws_wide, S.ws_in, n_el);
+    if (!want_resident) {
+      const size_t n_pw = static_cast<size_t>(H) * PD;
+      const unsigned pgrid = static_cast<unsigned>((n_pw + 255u) / 256u);
+      vis_f32_to_f16_kernel<<<pgrid, 256, 0, S.st>>>(
+          reinterpret_cast<const float*>(S.w_slot[0]),
+          reinterpret_cast<__half*>(S.w_slot[1]), n_pw);
+      if (has_w1) {
+        vis_f32_to_f16_kernel<<<pgrid, 256, 0, S.st>>>(
+            reinterpret_cast<const float*>(S.w_slot[0] + patch_raw_one),
+            reinterpret_cast<__half*>(S.w_slot[1] + patch_f16_one), n_pw);
+      }
+    }
+    const __half* pw0 = want_resident ? reinterpret_cast<const __half*>(S.w_res + res_L.patch_w0)
+                                      : reinterpret_cast<const __half*>(S.w_slot[1]);
+    const __half* pw1 = want_resident ? reinterpret_cast<const __half*>(S.w_res + res_L.patch_w1)
+                                      : reinterpret_cast<const __half*>(S.w_slot[1] + patch_f16_one);
+    launch_gemm(api, S.cublas, S.st, S.ws_in, pw0, S.ws_x, n_patch, H, req.patch_dim);
+    if (has_w1) launch_gemm(api, S.cublas, S.st, S.ws_in, pw1, S.ws_wide, n_patch, H, req.patch_dim);
+    vis_add_bias_pos2_kernel<<<dim3(static_cast<unsigned>(n_patch), static_cast<unsigned>((H + 255) / 256)), 256, 0, S.st>>>(
+        S.ws_x, has_w1 ? S.ws_wide : nullptr,
+        req.raw_patch_b.data ? S.ws_b : nullptr,
+        req.pos_emb ? S.ws_aux : nullptr, n_patch, H);
+  }
+  if (!want_resident) {
+    e = cudaEventRecord(S.ev_patch_done, S.st);
+    if (e != cudaSuccess) return fail_msg(std::string("vision raw: patch event failed: ") + cudaGetErrorString(e));
+    e = cudaStreamWaitEvent(S.feeder.copy_stream, S.ev_patch_done, 0);
+    if (e != cudaSuccess) return fail_msg(std::string("vision raw: patch wait failed: ") + cudaGetErrorString(e));
+    if (!issue_layer_copy(0)) return false;
+  }
+
+  // ---- 27 ViT layers ----
+  const unsigned attn_smem = static_cast<unsigned>(2 * 16 * DH * sizeof(float));
+  for (int l = 0; l < NL; ++l) {
+    const uint8_t* wbase = nullptr;
+    if (want_resident) {
+      wbase = S.w_res + res_L.layers_base + static_cast<size_t>(l) * layer_L.total;
+    } else {
+      const int k = l & 1;
+      e = cudaStreamWaitEvent(S.st, S.slot_ready[k], 0);
+      if (e != cudaSuccess) return fail_msg(std::string("vision raw: wait slot_ready failed: ") + cudaGetErrorString(e));
+      wbase = S.w_slot[k];
+      const auto& rl = req.raw_layers[l];
+      if (!convert_linear(S.w_slot[k], layer_L.qkv_w, rl.qkv_w) ||
+          !convert_linear(S.w_slot[k], layer_L.out_w, rl.out_w) ||
+          !convert_linear(S.w_slot[k], layer_L.up_w, rl.up_w) ||
+          !convert_linear(S.w_slot[k], layer_L.dn_w, rl.dn_w)) return false;
+    }
+    auto fptr = [&](size_t off) -> const float* { return reinterpret_cast<const float*>(wbase + off); };
+    auto hptr = [&](size_t off) -> const __half* { return reinterpret_cast<const __half*>(wbase + off); };
+    const auto& L = layer_L;
+
+    vis_layernorm_kernel<<<n_patch, 256, 0, S.st>>>(
+        S.ws_x, fptr(L.ln1_w), fptr(L.ln1_b), n_patch, H, req.ln_eps, S.ws_in, nullptr);
+
+    launch_gemm(api, S.cublas, S.st, S.ws_in, hptr(L.qkv_w), S.ws_wide, n_patch, 3 * H, H);
+    {
+      const int rope_thr = std::min(256, ((DH + 31) / 32) * 32);
+      vis_qkv_bias_rope_kernel<<<dim3(static_cast<unsigned>(n_patch), static_cast<unsigned>(NH)), rope_thr, 0, S.st>>>(
+          S.ws_wide, fptr(L.qkv_b), S.ws_cos, S.ws_sin, n_patch, H, NH, DH, /*interleaved_pairs=*/false);
+    }
+    vis_flash_attn_kernel<16><<<dim3(static_cast<unsigned>((n_patch + 3) / 4), static_cast<unsigned>(NH)), 128, attn_smem, S.st>>>(
+        S.ws_wide, S.ws_aux, n_patch, H, NH, DH, attn_scale);
+    {
+      const size_t n_el = N * static_cast<size_t>(H);
+      const unsigned grid = static_cast<unsigned>((n_el + 255u) / 256u);
+      vis_f32_to_f16_kernel<<<grid, 256, 0, S.st>>>(S.ws_aux, S.ws_in, n_el);
+    }
+
+    launch_gemm(api, S.cublas, S.st, S.ws_in, hptr(L.out_w), S.ws_aux, n_patch, H, H);
+    vis_add_bias_res_kernel<<<dim3(static_cast<unsigned>(n_patch), static_cast<unsigned>((H + 255) / 256)), 256, 0, S.st>>>(
+        S.ws_x, S.ws_aux, fptr(L.out_b), n_patch, H);
+
+    vis_layernorm_kernel<<<n_patch, 256, 0, S.st>>>(
+        S.ws_x, fptr(L.ln2_w), fptr(L.ln2_b), n_patch, H, req.ln_eps, S.ws_in, nullptr);
+
+    launch_gemm(api, S.cublas, S.st, S.ws_in, hptr(L.up_w), S.ws_wide, n_patch, FF, H);
+    vis_bias_gelu_to_f16_kernel<<<dim3(static_cast<unsigned>(n_patch), static_cast<unsigned>((FF + 255) / 256)), 256, 0, S.st>>>(
+        S.ws_wide, fptr(L.up_b), S.ws_in, n_patch, FF, req.ffn_gelu_tanh);
+
+    launch_gemm(api, S.cublas, S.st, S.ws_in, hptr(L.dn_w), S.ws_aux, n_patch, H, FF);
+    vis_add_bias_res_kernel<<<dim3(static_cast<unsigned>(n_patch), static_cast<unsigned>((H + 255) / 256)), 256, 0, S.st>>>(
+        S.ws_x, S.ws_aux, fptr(L.dn_b), n_patch, H);
+
+    if (!want_resident) {
+      const int k = l & 1;
+      e = cudaEventRecord(S.slot_done[k], S.st);
+      if (e != cudaSuccess) return fail_msg(std::string("vision raw: record slot_done failed: ") + cudaGetErrorString(e));
+      if (l + 1 < NL && !issue_layer_copy(l + 1)) return false;
+    }
+  }
+
+  // ---- Post LayerNorm ----
+  if (req.raw_post_ln_w.data && req.raw_post_ln_b.data) {
+    vis_layernorm_kernel<<<n_patch, 256, 0, S.st>>>(
+        S.ws_x, S.ws_ln_w, S.ws_ln_b, n_patch, H, req.ln_eps, S.ws_in, nullptr);
+  } else {
+    const size_t n_el = N * static_cast<size_t>(H);
+    const unsigned grid = static_cast<unsigned>((n_el + 255u) / 256u);
+    vis_f32_to_f16_kernel<<<grid, 256, 0, S.st>>>(S.ws_x, S.ws_in, n_el);
+  }
+
+  // ---- Patch Merger MLP ----
+  const __half* mm0_w = nullptr;
+  const float* mm0_b = nullptr;
+  const __half* mm2_w = nullptr;
+  const float* mm2_b = nullptr;
+  if (want_resident) {
+    mm0_w = reinterpret_cast<const __half*>(S.w_res + res_L.mm0_w);
+    mm0_b = reinterpret_cast<const float*>(S.w_res + res_L.mm0_b);
+    mm2_w = reinterpret_cast<const __half*>(S.w_res + res_L.mm2_w);
+    mm2_b = reinterpret_cast<const float*>(S.w_res + res_L.mm2_b);
+  } else {
+    // slot 0 was last used by layer NL-1 (if even) or NL-2; slot_done[0] is always recorded for NL>=1.
+    e = cudaStreamWaitEvent(S.feeder.copy_stream, S.slot_done[0], 0);
+    if (e != cudaSuccess) return fail_msg(std::string("vision raw: merger slot0 wait failed: ") + cudaGetErrorString(e));
+    if (!send_raw(S.w_slot[0] + mm0_L.w, req.raw_mm0_w) || !send_raw(S.w_slot[0] + mm0_L.b, req.raw_mm0_b)) return false;
+    e = cudaEventRecord(S.slot_ready[0], S.feeder.copy_stream);
+    if (e != cudaSuccess) return fail_msg(std::string("vision raw: merger slot0 record failed: ") + cudaGetErrorString(e));
+    e = cudaStreamWaitEvent(S.st, S.slot_ready[0], 0);
+    if (e != cudaSuccess) return fail_msg(std::string("vision raw: merger slot0 wait failed: ") + cudaGetErrorString(e));
+    if (!convert_linear(S.w_slot[0], mm0_L.w, req.raw_mm0_w)) return false;
+    mm0_w = reinterpret_cast<const __half*>(S.w_slot[0] + mm0_L.w);
+    mm0_b = reinterpret_cast<const float*>(S.w_slot[0] + mm0_L.b);
+  }
+  launch_gemm(api, S.cublas, S.st, S.ws_in, mm0_w, S.ws_wide, n_merged, req.merge_dim, req.merge_dim);
+  vis_bias_gelu_to_f16_kernel<<<dim3(static_cast<unsigned>(n_merged), static_cast<unsigned>((req.merge_dim + 255) / 256)), 256, 0, S.st>>>(
+      S.ws_wide, mm0_b, S.ws_in, n_merged, req.merge_dim, req.merger_gelu_tanh);
+
+  if (!want_resident) {
+    if (NL > 1) {
+      e = cudaStreamWaitEvent(S.feeder.copy_stream, S.slot_done[1], 0);
+      if (e != cudaSuccess) return fail_msg(std::string("vision raw: merger slot1 wait failed: ") + cudaGetErrorString(e));
+    }
+    if (!send_raw(S.w_slot[1] + mm2_L.w, req.raw_mm2_w) || !send_raw(S.w_slot[1] + mm2_L.b, req.raw_mm2_b)) return false;
+    e = cudaEventRecord(S.slot_ready[1], S.feeder.copy_stream);
+    if (e != cudaSuccess) return fail_msg(std::string("vision raw: merger slot1 record failed: ") + cudaGetErrorString(e));
+    e = cudaStreamWaitEvent(S.st, S.slot_ready[1], 0);
+    if (e != cudaSuccess) return fail_msg(std::string("vision raw: merger slot1 wait failed: ") + cudaGetErrorString(e));
+    if (!convert_linear(S.w_slot[1], mm2_L.w, req.raw_mm2_w)) return false;
+    mm2_w = reinterpret_cast<const __half*>(S.w_slot[1] + mm2_L.w);
+    mm2_b = reinterpret_cast<const float*>(S.w_slot[1] + mm2_L.b);
+  }
+  launch_gemm(api, S.cublas, S.st, S.ws_in, mm2_w, S.ws_aux, n_merged, req.out_dim, req.merge_dim);
+  vis_add_bias_kernel<<<dim3(static_cast<unsigned>(n_merged), static_cast<unsigned>((req.out_dim + 255) / 256)), 256, 0, S.st>>>(
+      S.ws_aux, mm2_b, n_merged, req.out_dim);
+
+  const cudaError_t launch_err = cudaGetLastError();
+  if (launch_err != cudaSuccess) return fail_msg(std::string("vision raw CUDA kernel launch failed: ") + cudaGetErrorString(launch_err));
+  if (cudaMemcpyAsync(req.out_embeds, S.ws_aux, NM * OD * sizeof(float), cudaMemcpyDeviceToHost, S.st) != cudaSuccess ||
+      cudaStreamSynchronize(S.st) != cudaSuccess) {
+    return fail_msg("vision raw CUDA sync/D2H failed");
+  }
+  if (const char* te = std::getenv("VX_VISION_TIMING"); te && *te && std::strcmp(te, "0") != 0) {
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+    std::fprintf(stderr, "[vision-cuda] %s encode %d patches / %d tokens: %.2f ms\n",
+                 want_resident ? "resident" : "stream", n_patch, n_merged, ms);
+  }
+  return true;
+}
+
 bool vision_cuda_forward_impl(const VisionCudaRequest& req, std::string* err_out) {
+  if (req.raw_weights && req.vision_arch == VisionArch::Qwen4VL) {
+    return vis_raw_forward_qwen4(req, err_out);
+  }
   auto fail_msg = [&](const std::string& msg) -> bool {
     if (err_out) *err_out = msg;
     (void)cudaGetLastError();

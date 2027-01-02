@@ -48,7 +48,7 @@
     {
       "name": "bee-qwen4",
       "displayName": "BeeFast Qwen4-only V100 sm_70 Release (minimal, stubbed unrelated models)",
-      "description": "Minimal Qwen4 VTQ/MoE build: excludes dense/axd, ds41, hy4, mistral5/gemma4 CUDA engines, vision CUDA, fitq2, engine_kcheck; stubs at link level. Target vx.",
+      "description": "Minimal Qwen4 VTQ/MoE build: excludes dense/axd, ds41, hy4, mistral5/gemma4 CUDA engines, fitq2, engine_kcheck; stubs at link level. Qwen4 ViT vision CUDA (mmproj streaming/resident) is enabled. Target vx.",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build-qwen4",
       "cacheVariables": {

@@ -1,8 +1,8 @@
 #pragma once
 // Qwen4 / Qwen3-VL Vision Encoder (mmproj GGUF loader + 27-layer ViT + 2x2 spatial patch merger).
 // Supports standalone mmproj-*.gguf (F16 / BF16 / F32 / quantized) or embedded v.* tensors,
-// runs on CUDA via block-streaming cuBLAS/CUDA kernels (<85 MB peak VRAM) with automatic
-// multi-threaded CPU FP32 fallback for host-only builds and ultra-tight VRAM environments.
+// runs on CUDA via pooled-workspace cuBLAS/CUDA kernels (raw-mmproj BF16/F32 streaming or
+// resident FP16 cache for Qwen4) with multi-threaded CPU FP32 fallback for host-only builds.
 #include <cstddef>
 #include <cstdint>
 #include <list>
@@ -61,6 +61,14 @@ struct VisionConfig {
 VisionWeightQuant parse_vision_quant(std::string_view s, VisionWeightQuant dflt = VisionWeightQuant::Int8Row);
 const char* vision_weight_quant_name(VisionWeightQuant q);
 const char* vision_arch_name(VisionArch a);
+
+// Phase 2 Qwen4 CUDA vision residency/sizing:
+//   0 = auto (resident when it fits, else stream), 1 = stream (zero permanent weight VRAM), 2 = resident.
+// Parsed from VX_VISION_WEIGHTS=auto|stream|resident.
+int parse_vision_weights_mode();
+uint64_t vision_workspace_bytes(const VisionConfig& cfg, int max_tokens);
+uint64_t vision_linear_bytes(const VisionConfig& cfg);
+uint64_t vision_reserve_bytes(const VisionConfig& cfg, int max_tokens, int weights_mode);
 
 // Single source of truth for disabling vision across all backends (Qwen4, Gemma4, Mistral5):
 // true when `--no-vision`, explicit `--mmproj 0|off|none|false`, or unset `--mmproj` with `VX_MMPROJ=0|off|none|false`.
@@ -185,6 +193,13 @@ class VisionEncoder {
     std::vector<float> std_scale;       // Gemma4 optional [H] FP32
   };
 
+  // Raw mmap weight snapshot for Qwen4VL lazy serving: keeps the model mapping alive and
+  // exposes tensor views directly into it (zero host heap copy of the ~0.9 GB mmproj).
+  struct RawSnapshot {
+    std::shared_ptr<gguf::ModelFiles> mmf;
+    VisionRawWeights raw;
+  };
+
   VisionConfig cfg_;
   bool max_pixels_explicit_ = false;
   std::string source_path_;
@@ -192,9 +207,13 @@ class VisionEncoder {
   bool lazy_mode_ = false;
   mutable std::mutex load_mu_;
   mutable std::shared_ptr<const VisionWeights> weights_;
+  mutable std::shared_ptr<const RawSnapshot> raw_;
+  mutable bool raw_unavailable_ = false;
 
   std::shared_ptr<VisionWeights> build_weights(const gguf::ModelFiles& mf) const;
   std::shared_ptr<const VisionWeights> acquire_weights() const;
+  bool build_raw_weights(const gguf::ModelFiles& mf, VisionRawWeights& out) const;
+  std::shared_ptr<const RawSnapshot> acquire_raw_weights() const;
 
   void forward_cpu(const VisionWeights& w,
                    const float* patches,
@@ -226,7 +245,7 @@ class VisionEncoder {
                             int n_merged,
                             float* out_embeds) const;
 
-  std::vector<float> interpolate_pos_embed_impl(const VisionWeights& w, int gh, int gw) const;
+  std::vector<float> interpolate_pos_embed_from_table(const float* pos_table, int gh, int gw) const;
 
   VisionSpan encode_image_impl(const RgbImage& img,
                                const std::string& digest_hex,

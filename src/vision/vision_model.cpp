@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -128,6 +129,34 @@ inline float gelu_erf(float x) {
 
 inline float silu_f32(float x) {
   return x / (1.0f + std::exp(-x));
+}
+
+// GELU flavour selection for Qwen4 vision (VX_VISION_GELU=auto|tanh|erf).
+// auto keeps the upstream/HF-verified defaults: FFN from clip.use_gelu (tanh), merger erf.
+inline void resolve_vision_gelu_flags(bool cfg_ffn_tanh, bool* ffn_tanh, bool* merger_tanh) {
+  *ffn_tanh = cfg_ffn_tanh;
+  *merger_tanh = false;
+  const auto env = platform::env_utf8("VX_VISION_GELU");
+  if (!env || env->empty()) return;
+  std::string s;
+  for (unsigned char ch : *env) s.push_back(static_cast<char>(std::tolower(ch)));
+  while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+  while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+  if (s == "tanh") {
+    *ffn_tanh = true;
+    *merger_tanh = true;
+  } else if (s == "erf") {
+    *ffn_tanh = false;
+    *merger_tanh = false;
+  }
+}
+
+inline bool vision_cpu_fallback_enabled() {
+  const auto env = platform::env_utf8("VX_VISION_CPU_FALLBACK");
+  if (!env || env->empty()) return false;
+  std::string s;
+  for (unsigned char ch : *env) s.push_back(static_cast<char>(std::tolower(ch)));
+  return s == "1" || s == "true" || s == "on" || s == "yes";
 }
 
 void quantize_f32_to_int8row(const float* src, int M, int K,
@@ -1020,6 +1049,90 @@ std::string format_vision_summary(const VisionConfig& cfg, const std::string& so
       source_path.empty() ? "" : std::format(", {}", source_path));
 }
 
+int parse_vision_weights_mode() {
+  const auto env = platform::env_utf8("VX_VISION_WEIGHTS");
+  if (!env || env->empty()) return 0;
+  std::string s;
+  for (unsigned char ch : *env) s.push_back(static_cast<char>(std::tolower(ch)));
+  // Accept "auto", "stream", "resident"; also tolerate leading/trailing whitespace.
+  while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+  while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+  if (s == "auto" || s == "0") return 0;
+  if (s == "stream" || s == "1") return 1;
+  if (s == "resident" || s == "2") return 2;
+  return 0;
+}
+
+static uint64_t vis_align256_u64(uint64_t n) { return (n + 255ull) & ~255ull; }
+
+uint64_t vision_workspace_bytes(const VisionConfig& c, int max_tokens) {
+  if (c.vision_arch != VisionArch::Qwen4VL || max_tokens <= 0) return 0;
+  const uint64_t H = static_cast<uint64_t>(c.hidden_size);
+  const uint64_t FF = static_cast<uint64_t>(c.intermediate_size);
+  const uint64_t P = static_cast<uint64_t>(c.patch_size);
+  const uint64_t PD = 3ull * P * P;
+  const uint64_t m = static_cast<uint64_t>(std::max(1, c.spatial_merge_size));
+  const uint64_t MD = H * m * m;
+  const uint64_t OD = static_cast<uint64_t>(c.projection_dim);
+  const uint64_t N = 4ull * static_cast<uint64_t>(max_tokens);
+  const uint64_t NM = static_cast<uint64_t>(max_tokens);
+  const uint64_t rope_w = static_cast<uint64_t>(std::max(1, c.d_head / 2));
+  const uint64_t x_aux = std::max(N * H, NM * OD);
+  const uint64_t wide = std::max<uint64_t>({N * 3ull * H, N * FF, NM * MD, NM * OD, N * PD});
+  const uint64_t in_f16 = std::max<uint64_t>({N * H, N * FF, N * PD, NM * MD});
+  const uint64_t b_f32 = std::max<uint64_t>({3ull * H, FF, MD, OD});
+  const uint64_t rope = N * rope_w;
+  return vis_align256_u64(x_aux * 4) * 2 + vis_align256_u64(wide * 4) + vis_align256_u64(in_f16 * 2) +
+         vis_align256_u64(b_f32 * 4) + vis_align256_u64(H * 4) * 2 + vis_align256_u64(rope * 4) * 2;
+}
+
+uint64_t vision_linear_bytes(const VisionConfig& c) {
+  if (c.vision_arch != VisionArch::Qwen4VL) return 0;
+  const uint64_t H = static_cast<uint64_t>(c.hidden_size);
+  const uint64_t FF = static_cast<uint64_t>(c.intermediate_size);
+  const uint64_t P = static_cast<uint64_t>(c.patch_size);
+  const uint64_t PD = 3ull * P * P;
+  const uint64_t m = static_cast<uint64_t>(std::max(1, c.spatial_merge_size));
+  const uint64_t MD = H * m * m;
+  const uint64_t OD = static_cast<uint64_t>(c.projection_dim);
+  const uint64_t n_patch = c.has_temporal_patch ? 2ull : 1ull;
+  const uint64_t per_layer = 3ull * H * H + H * H + FF * H + H * FF;
+  const uint64_t elems = n_patch * H * PD + static_cast<uint64_t>(std::max(0, c.n_layer)) * per_layer +
+                         MD * MD + OD * MD;
+  return elems * 2ull;  // stored as FP16 on the GPU
+}
+
+static uint64_t vision_slot_bytes(const VisionConfig& c) {
+  const uint64_t H = static_cast<uint64_t>(c.hidden_size);
+  const uint64_t FF = static_cast<uint64_t>(c.intermediate_size);
+  const uint64_t P = static_cast<uint64_t>(c.patch_size);
+  const uint64_t PD = 3ull * P * P;
+  const uint64_t m = static_cast<uint64_t>(std::max(1, c.spatial_merge_size));
+  const uint64_t MD = H * m * m;
+  const uint64_t OD = static_cast<uint64_t>(c.projection_dim);
+  const uint64_t layer_lin = (3ull * H * H + H * H + FF * H + H * FF) * 2ull;
+  const uint64_t layer_f32 = (9ull * H + FF) * 4ull + 16ull * 256ull;  // aligned F32 norm/bias vectors
+  return vis_align256_u64(std::max<uint64_t>({layer_lin + layer_f32, MD * MD * 2ull, OD * MD * 2ull, H * PD * 2ull})) +
+         (256ull << 10);  // streamed merger biases / patch staging slack
+}
+
+uint64_t vision_reserve_bytes(const VisionConfig& c, int max_tokens, int weights_mode) {
+  if (c.vision_arch != VisionArch::Qwen4VL || max_tokens <= 0) return 0;
+  const uint64_t ws = vision_workspace_bytes(c, max_tokens);
+  const uint64_t mode = (weights_mode == 1) ? 1ull : 2ull;  // auto promises resident when it fits
+  if (mode == 1ull) {
+    return ws + 2ull * vision_slot_bytes(c) + (64ull << 20);
+  }
+  const uint64_t H = static_cast<uint64_t>(c.hidden_size);
+  const uint64_t FF = static_cast<uint64_t>(c.intermediate_size);
+  const uint64_t m = static_cast<uint64_t>(std::max(1, c.spatial_merge_size));
+  const uint64_t MD = H * m * m;
+  const uint64_t OD = static_cast<uint64_t>(c.projection_dim);
+  const uint64_t f32_params = (static_cast<uint64_t>(std::max(0, c.n_layer)) * (9ull * H + FF) + 5ull * H + MD + OD) * 4ull +
+                              (static_cast<uint64_t>(std::max(0, c.n_layer)) * 8ull + 16ull) * 256ull;
+  return ws + vision_linear_bytes(c) + f32_params + (64ull << 20);
+}
+
 std::shared_ptr<VisionEncoder> VisionEncoder::load_file(const std::string& mmproj_path,
                                                         int expected_llm_hidden,
                                                         VisionWeightQuant quant) {
@@ -1081,6 +1194,110 @@ std::shared_ptr<VisionEncoder> VisionEncoder::load(const gguf::ModelFiles& mf,
   }
   enc->weights_ = enc->build_weights(mf);
   return enc;
+}
+
+bool VisionEncoder::build_raw_weights(const gguf::ModelFiles& mf, VisionRawWeights& out) const {
+  if (cfg_.vision_arch != VisionArch::Qwen4VL) return false;
+  if (mf.is_fitq() || mf.is_fitq2()) return false;
+  const auto& c = cfg_;
+  const uint64_t H = static_cast<uint64_t>(c.hidden_size);
+  const uint64_t FF = static_cast<uint64_t>(c.intermediate_size);
+  const uint64_t P = static_cast<uint64_t>(c.patch_size);
+  const uint64_t PD = 3ull * P * P;
+  const uint64_t m = static_cast<uint64_t>(std::max(1, c.spatial_merge_size));
+  const uint64_t MD = H * m * m;
+  const uint64_t OD = static_cast<uint64_t>(c.projection_dim);
+  const uint64_t num_pos = static_cast<uint64_t>(c.num_position_embeddings);
+
+  auto grab = [&](const std::string& name, uint64_t expect_n, bool is_f32, VisionRawTensor& dst) -> bool {
+    const auto* ti = mf.tensor(name);
+    if (!ti) return false;
+    if (expect_n > 0 && ti->n_elems != expect_n) return false;
+    const bool type_ok = is_f32
+                             ? (ti->type == static_cast<uint32_t>(GgmlType::F32))
+                             : (ti->type == static_cast<uint32_t>(GgmlType::F16) ||
+                                ti->type == static_cast<uint32_t>(GgmlType::BF16));
+    if (!type_ok) return false;
+    const uint64_t width = is_f32 ? 4ull : 2ull;
+    if (ti->nbytes < ti->n_elems * width) return false;
+    const uint8_t* data = mf.tensor_data(*ti);
+    if (!data) return false;
+    dst.data = data;
+    dst.type = ti->type;
+    dst.n = ti->n_elems;
+    return true;
+  };
+
+  out = VisionRawWeights{};
+  uint64_t linear_bytes = 0;
+  auto grab_linear = [&](const std::string& name, uint64_t expect_n, VisionRawTensor& dst) -> bool {
+    if (!grab(name, expect_n, /*is_f32=*/false, dst)) return false;
+    linear_bytes += expect_n * 2ull;
+    return true;
+  };
+
+  const bool has_w1 = c.has_temporal_patch && mf.tensor("v.patch_embd.weight.1") != nullptr;
+  if (!grab("v.patch_embd.weight", H * PD, /*is_f32=*/true, out.patch_w0)) return false;
+  if (has_w1) {
+    if (!grab("v.patch_embd.weight.1", H * PD, /*is_f32=*/true, out.patch_w1)) return false;
+  } else {
+    out.patch_w1 = out.patch_w0;
+  }
+  linear_bytes += (has_w1 ? 2ull : 1ull) * H * PD * 2ull;
+  if (mf.tensor("v.patch_embd.bias")) {
+    if (!grab("v.patch_embd.bias", H, /*is_f32=*/true, out.patch_b)) return false;
+  }
+  if (!grab("v.position_embd.weight", num_pos * H, /*is_f32=*/true, out.pos_emb)) return false;
+
+  out.layers.resize(static_cast<size_t>(std::max(0, c.n_layer)));
+  for (int l = 0; l < c.n_layer; ++l) {
+    auto& rl = out.layers[static_cast<size_t>(l)];
+    const std::string pfx = std::format("v.blk.{}.", l);
+    if (!grab(pfx + "ln1.weight", H, true, rl.ln1_w)) return false;
+    if (!grab(pfx + "ln1.bias", H, true, rl.ln1_b)) return false;
+    if (!grab_linear(pfx + "attn_qkv.weight", 3ull * H * H, rl.qkv_w)) return false;
+    if (!grab(pfx + "attn_qkv.bias", 3ull * H, true, rl.qkv_b)) return false;
+    if (!grab_linear(pfx + "attn_out.weight", H * H, rl.out_w)) return false;
+    if (!grab(pfx + "attn_out.bias", H, true, rl.out_b)) return false;
+    if (!grab(pfx + "ln2.weight", H, true, rl.ln2_w)) return false;
+    if (!grab(pfx + "ln2.bias", H, true, rl.ln2_b)) return false;
+    if (!grab_linear(pfx + "ffn_up.weight", FF * H, rl.up_w)) return false;
+    if (!grab(pfx + "ffn_up.bias", FF, true, rl.up_b)) return false;
+    if (!grab_linear(pfx + "ffn_down.weight", H * FF, rl.dn_w)) return false;
+    if (!grab(pfx + "ffn_down.bias", H, true, rl.dn_b)) return false;
+  }
+
+  if (c.has_post_ln) {
+    if (!grab("v.post_ln.weight", H, true, out.post_ln_w)) return false;
+    if (!grab("v.post_ln.bias", H, true, out.post_ln_b)) return false;
+  }
+  if (!grab_linear("mm.0.weight", MD * MD, out.mm0_w)) return false;
+  if (!grab("mm.0.bias", MD, true, out.mm0_b)) return false;
+  if (!grab_linear("mm.2.weight", OD * MD, out.mm2_w)) return false;
+  if (!grab("mm.2.bias", OD, true, out.mm2_b)) return false;
+  out.linear_bytes = linear_bytes;
+  return true;
+}
+
+std::shared_ptr<const VisionEncoder::RawSnapshot> VisionEncoder::acquire_raw_weights() const {
+  std::lock_guard lk(load_mu_);
+  if (raw_) return raw_;
+  if (raw_unavailable_) return nullptr;
+  if (source_path_.empty()) return nullptr;
+  try {
+    auto mf = std::make_shared<gguf::ModelFiles>(gguf::ModelFiles::open(platform::utf8_path(source_path_)));
+    auto snap = std::make_shared<RawSnapshot>();
+    snap->mmf = std::move(mf);
+    if (!build_raw_weights(*snap->mmf, snap->raw)) {
+      raw_unavailable_ = true;
+      return nullptr;
+    }
+    raw_ = snap;
+    return raw_;
+  } catch (const std::exception&) {
+    raw_unavailable_ = true;
+    return nullptr;
+  }
 }
 
 std::shared_ptr<VisionEncoder::VisionWeights> VisionEncoder::build_weights(const gguf::ModelFiles& mf) const {
@@ -1277,16 +1494,18 @@ std::shared_ptr<const VisionEncoder::VisionWeights> VisionEncoder::acquire_weigh
 
 bool VisionEncoder::weights_loaded() const {
   std::lock_guard lk(load_mu_);
-  return weights_ != nullptr;
+  return weights_ != nullptr || raw_ != nullptr;
 }
 
 uint64_t VisionEncoder::loaded_weight_bytes() const {
   std::shared_ptr<const VisionWeights> w;
+  std::shared_ptr<const RawSnapshot> raw;
   {
     std::lock_guard lk(load_mu_);
     w = weights_;
+    raw = raw_;
   }
-  if (!w) return 0;
+  if (!w) return raw ? raw->raw.linear_bytes : 0;
   uint64_t b = 0;
   b += w->patch_w.size() * sizeof(uint16_t) + w->patch_b.size() * sizeof(float);
   b += w->pre_ln_w.size() * sizeof(float) + w->pos_embd.size() * sizeof(float);
@@ -1314,19 +1533,28 @@ uint64_t VisionEncoder::loaded_weight_bytes() const {
 
 void VisionEncoder::unload_weights() const {
   std::shared_ptr<const VisionWeights> dropped;
+  std::shared_ptr<const RawSnapshot> dropped_raw;
   {
     std::lock_guard lk(load_mu_);
     if (!lazy_mode_) return;
     dropped = std::move(weights_);
+    dropped_raw = std::move(raw_);
   }
 }
 
 std::vector<float> VisionEncoder::interpolate_pos_embed(int gh, int gw) const {
+  if (cfg_.vision_arch == VisionArch::Qwen4VL && lazy_mode_) {
+    if (auto raw = acquire_raw_weights()) {
+      if (raw->raw.pos_emb.data) {
+        return interpolate_pos_embed_from_table(static_cast<const float*>(raw->raw.pos_emb.data), gh, gw);
+      }
+    }
+  }
   const auto w = acquire_weights();
-  return interpolate_pos_embed_impl(*w, gh, gw);
+  return interpolate_pos_embed_from_table(w->pos_embd.data(), gh, gw);
 }
 
-std::vector<float> VisionEncoder::interpolate_pos_embed_impl(const VisionWeights& w, int gh, int gw) const {
+std::vector<float> VisionEncoder::interpolate_pos_embed_from_table(const float* pos_table, int gh, int gw) const {
   const int H = cfg_.hidden_size;
   const int m = cfg_.spatial_merge_size;
   const int S = static_cast<int>(std::llround(std::sqrt(static_cast<double>(cfg_.num_position_embeddings))));
@@ -1356,10 +1584,10 @@ std::vector<float> VisionEncoder::interpolate_pos_embed_impl(const VisionWeights
           const float w10 = wy1 * wx0;
           const float w11 = wy1 * wx1;
 
-          const float* p00 = w.pos_embd.data() + static_cast<size_t>(y0 * S + x0) * static_cast<size_t>(H);
-          const float* p01 = w.pos_embd.data() + static_cast<size_t>(y0 * S + x1) * static_cast<size_t>(H);
-          const float* p10 = w.pos_embd.data() + static_cast<size_t>(y1 * S + x0) * static_cast<size_t>(H);
-          const float* p11 = w.pos_embd.data() + static_cast<size_t>(y1 * S + x1) * static_cast<size_t>(H);
+          const float* p00 = pos_table + static_cast<size_t>(y0 * S + x0) * static_cast<size_t>(H);
+          const float* p01 = pos_table + static_cast<size_t>(y0 * S + x1) * static_cast<size_t>(H);
+          const float* p10 = pos_table + static_cast<size_t>(y1 * S + x0) * static_cast<size_t>(H);
+          const float* p11 = pos_table + static_cast<size_t>(y1 * S + x1) * static_cast<size_t>(H);
           float* dst = out.data() + static_cast<size_t>(p) * static_cast<size_t>(H);
           for (int i = 0; i < H; ++i) {
             dst[i] = w00 * p00[i] + w01 * p01[i] + w10 * p10[i] + w11 * p11[i];
@@ -1970,8 +2198,8 @@ VisionSpan VisionEncoder::encode_image_impl(const RgbImage& img,
                                             int64_t max_px,
                                             int cuda_device,
                                             bool* ran_cuda_out) const {
-  const auto w = acquire_weights();
   if (cfg_.vision_arch == VisionArch::Mistral5) {
+    const auto w = acquire_weights();
     const PixtralPatchBatch pb = preprocess_pixtral_image(
         img, cfg_.patch_size, cfg_.spatial_merge_size, cfg_.default_image_size,
         max_px, cfg_.image_mean, cfg_.image_std);
@@ -2055,6 +2283,7 @@ VisionSpan VisionEncoder::encode_image_impl(const RgbImage& img,
   }
 
   if (cfg_.vision_arch == VisionArch::Gemma4) {
+    const auto w = acquire_weights();
     const int pool_k = cfg_.spatial_merge_size;
     const int side_mult = cfg_.patch_size * pool_k;
     int max_soft = cfg_.default_output_length;
@@ -2165,6 +2394,7 @@ VisionSpan VisionEncoder::encode_image_impl(const RgbImage& img,
     return span;
   }
 
+  const auto t_begin = std::chrono::steady_clock::now();
   const int factor = cfg_.patch_size * cfg_.spatial_merge_size;
   const auto [rh, rw] = smart_resize(img.height, img.width, factor, cfg_.min_pixels, max_px);
   const RgbImage resized = resize_bicubic_rgb(img, rw, rh);
@@ -2174,16 +2404,29 @@ VisionSpan VisionEncoder::encode_image_impl(const RgbImage& img,
   const int n_patches = pb.grid_h * pb.grid_w;
   const int merge_unit = cfg_.spatial_merge_size * cfg_.spatial_merge_size;
   const int n_merged = n_patches / merge_unit;
+  const int merge_dim = cfg_.hidden_size * merge_unit;
 
-  const std::vector<float> pos_emb = interpolate_pos_embed_impl(*w, pb.grid_h, pb.grid_w);
+  const bool want_cuda = (cuda_device >= 0) && (get_cuda_vision_forward() != nullptr);
+  std::shared_ptr<const RawSnapshot> raw_snap;
+  std::shared_ptr<const VisionWeights> legacy_w;
+  if (want_cuda && lazy_mode_) raw_snap = acquire_raw_weights();
+  if (!raw_snap) legacy_w = acquire_weights();
+  const float* pos_table = raw_snap ? static_cast<const float*>(raw_snap->raw.pos_emb.data)
+                                    : legacy_w->pos_embd.data();
+  const std::vector<float> pos_emb = interpolate_pos_embed_from_table(pos_table, pb.grid_h, pb.grid_w);
   std::vector<float> rope_cos, rope_sin;
   build_vision_rope_2d(pb.grid_h, pb.grid_w, rope_cos, rope_sin);
+
+  bool ffn_tanh = true, merger_tanh = false;
+  resolve_vision_gelu_flags(cfg_.use_gelu, &ffn_tanh, &merger_tanh);
+  const double preprocess_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_begin).count();
 
   auto embeds = std::make_shared<std::vector<float>>(
       static_cast<size_t>(n_merged) * static_cast<size_t>(cfg_.projection_dim));
 
   bool ran_cuda = false;
-  if (cuda_device >= 0) {
+  if (want_cuda) {
     if (auto fn = get_cuda_vision_forward()) {
       VisionCudaRequest req;
       req.device = cuda_device;
@@ -2194,39 +2437,85 @@ VisionSpan VisionEncoder::encode_image_impl(const RgbImage& img,
       req.n_head = cfg_.n_head;
       req.d_head = cfg_.d_head;
       req.inter = cfg_.intermediate_size;
-      req.merge_dim = cfg_.hidden_size * merge_unit;
+      req.merge_dim = merge_dim;
       req.out_dim = cfg_.projection_dim;
       req.patch_dim = 3 * cfg_.patch_size * cfg_.patch_size;
       req.ln_eps = cfg_.ln_eps;
-      req.use_gelu_tanh = cfg_.use_gelu;
+      req.use_gelu_tanh = ffn_tanh;
+      req.ffn_gelu_tanh = ffn_tanh;
+      req.merger_gelu_tanh = merger_tanh;
       req.patches = pb.patches.data();
       req.pos_emb = pos_emb.data();
       req.rope_cos = rope_cos.data();
       req.rope_sin = rope_sin.data();
-      req.patch_w = w->patch_w.data();
-      req.patch_b = w->patch_b.data();
-      req.layers = w->layers.data();
-      req.post_ln_w = cfg_.has_post_ln ? w->post_ln_w.data() : nullptr;
-      req.post_ln_b = cfg_.has_post_ln ? w->post_ln_b.data() : nullptr;
-      req.mm0_w = w->mm0_w.data();
-      req.mm0_b = w->mm0_b.data();
-      req.mm2_w = w->mm2_w.data();
-      req.mm2_b = w->mm2_b.data();
       req.out_embeds = embeds->data();
+
+      if (raw_snap) {
+        const auto& rw = raw_snap->raw;
+        req.raw_weights = true;
+        req.raw_layers = rw.layers.data();
+        req.raw_patch_w0 = rw.patch_w0;
+        req.raw_patch_w1 = rw.patch_w1;
+        req.raw_patch_b = rw.patch_b;
+        req.raw_pos_emb = rw.pos_emb;
+        req.raw_post_ln_w = rw.post_ln_w;
+        req.raw_post_ln_b = rw.post_ln_b;
+        req.raw_mm0_w = rw.mm0_w;
+        req.raw_mm0_b = rw.mm0_b;
+        req.raw_mm2_w = rw.mm2_w;
+        req.raw_mm2_b = rw.mm2_b;
+        req.weights_mode = parse_vision_weights_mode();
+        const int64_t unit_px = static_cast<int64_t>(factor) * static_cast<int64_t>(factor);
+        int64_t max_tok = (max_px + unit_px - 1) / unit_px + 4;
+        if (max_tok < n_merged) max_tok = n_merged;
+        if (max_tok > 16384) max_tok = 16384;
+        req.ws_max_merged = static_cast<int>(max_tok);
+        req.ws_max_patches = static_cast<int>(4 * max_tok);
+      } else {
+        const auto& w = *legacy_w;
+        req.patch_w = w.patch_w.data();
+        req.patch_b = w.patch_b.data();
+        req.layers = w.layers.data();
+        req.post_ln_w = cfg_.has_post_ln ? w.post_ln_w.data() : nullptr;
+        req.post_ln_b = cfg_.has_post_ln ? w.post_ln_b.data() : nullptr;
+        req.mm0_w = w.mm0_w.data();
+        req.mm0_b = w.mm0_b.data();
+        req.mm2_w = w.mm2_w.data();
+        req.mm2_b = w.mm2_b.data();
+      }
 
       std::string cuda_err;
       ran_cuda = fn(req, &cuda_err);
       if (!ran_cuda && !cuda_err.empty()) {
         std::fprintf(stderr, "vx: vision CUDA fallback to CPU (%s)\n", cuda_err.c_str());
       }
+      if (!ran_cuda && raw_snap) {
+        if (!vision_cpu_fallback_enabled()) {
+          fail("vision: CUDA vision encode failed: {}", cuda_err.empty() ? "unknown CUDA error" : cuda_err);
+        }
+        auto w = acquire_weights();
+        forward_cpu(*w, pb.patches.data(), pos_emb.data(), rope_cos.data(), rope_sin.data(),
+                    n_patches, n_merged, embeds->data());
+      }
     }
   }
 
-  if (!ran_cuda) {
-    forward_cpu(*w, pb.patches.data(), pos_emb.data(), rope_cos.data(), rope_sin.data(),
+  if (!ran_cuda && !raw_snap) {
+    forward_cpu(*legacy_w, pb.patches.data(), pos_emb.data(), rope_cos.data(), rope_sin.data(),
                 n_patches, n_merged, embeds->data());
   }
   if (ran_cuda_out) *ran_cuda_out = ran_cuda;
+  const double total_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_begin).count();
+  static std::atomic<int> vis_encode_logs{0};
+  const auto* timing_env = std::getenv("VX_VISION_TIMING");
+  const bool timing_on = timing_env && *timing_env && std::strcmp(timing_env, "0") != 0;
+  if (timing_on || vis_encode_logs.fetch_add(1) == 0) {
+    std::fprintf(stderr,
+                 "[vision] encode %dx%d -> %dx%d grid, %d tokens (%s, raw=%d): preprocess %.1f ms, total %.1f ms\n",
+                 img.width, img.height, pb.grid_w, pb.grid_h, n_merged, ran_cuda ? "cuda" : "cpu",
+                 raw_snap ? 1 : 0, preprocess_ms, total_ms);
+  }
 
   VisionSpan span;
   span.token_offset = 0;

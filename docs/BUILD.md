@@ -114,20 +114,23 @@ preset. It keeps the ABI settings of the full build but removes unrelated
 backends:
 
 - Excluded CUDA sources: Mistral 5, Gemma 4, dense/AXD, DeepSeek-V4.1,
-  Hy4, vision CUDA, `qwen4_fitq2_engine.cu`, and `engine_kcheck.cu`.
+  Hy4, `qwen4_fitq2_engine.cu`, and `engine_kcheck.cu`.
 - Excluded host libraries: `vxdense_host`, `vxds_host`, and `vxhy4_host`
   (placeholders are created so unused test fixture targets still configure).
 - Link-level stubs in `src/qwen4_only_stubs.cpp` and
   `src/qwen4_only_kcheck_stub.cu`: excluded model backends fail loudly if
-  called; `vx gpu-kcheck` returns exit code 2; vision CUDA reports no device.
+  called; `vx gpu-kcheck` returns exit code 2.
 - Kept real: Qwen4 GGUF/VTQ loading, the Qwen4 GPU engine including
   `engine_s1_gemv`, `engine_dense_gemv_*`, `engine_hc3_expert`,
   `engine_dense_expert`, `engine_pf_gemm`, TP-EP prefill (`tpep_pf_ops`),
-  DFlash2/MTP/speculative decoding, PLE/tier/offload host code, and HTTP serve.
+  DFlash2/MTP/speculative decoding, PLE/tier/offload host code, HTTP serve,
+  and **Qwen4 ViT vision CUDA** (`src/vision/vision_cuda.cu`, with raw-mmproj
+  streaming/resident weights and `VX_VISION_WEIGHTS`).
 
 Consequences: in the `bee-qwen4` build, only Qwen4-family models are usable;
-vision CUDA is absent (use `--vision off` for serving); `vx gpu-kcheck` is
-not available. Build the `bee` preset if you need the other backends.
+Qwen4 image input via `--mmproj` is available (Gemma 4 / Mistral 5 vision
+remains excluded); `vx gpu-kcheck` is not available. Build the `bee` preset if
+you need the other backends.
 
 ## Optional: PLE page-cache keeper
 

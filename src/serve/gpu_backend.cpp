@@ -1886,7 +1886,9 @@ class GpuBackend final : public Backend {
     if (!has_multi_stages) {
       apply_single_gpu_dflash2_s3_reserve(c, sc, slots, c.max_context);
     }
-    // Reserve transient VRAM for on-demand CUDA Vision encoder when --mmproj or embedded ViT tensors are active.
+    // Reserve VRAM for the Qwen4 CUDA Vision encoder when --mmproj or embedded ViT tensors are active.
+    // Phase 2: dynamic reserve from workspace(max_tokens) + resident/stream weights (+64 MiB margin),
+    // capped at ref_vram/3. Auto mode reserves for resident (runtime falls back to stream if unavailable).
     {
       auto is_vis_off = [](std::string_view v) {
         if (v.empty()) return false;
@@ -1909,9 +1911,47 @@ class GpuBackend final : public Backend {
         const std::string mm_res =
             skip_ext_mmproj_res ? std::string() : vision::discover_mmproj_path(mpath_res, explicit_mmproj_res, mb.hp.n_embd, mmproj_is_auto_res);
         if (!mm_res.empty() || vision::has_vision_tensors(mf)) {
-          const uint64_t ref_vram = has_multi_stages ? min_stage_eff_vram : eff_vram;
-          const uint64_t cap_b = (ref_vram > 0) ? std::min<uint64_t>(384ULL << 20, ref_vram / 8ULL) : (256ULL << 20);
-          c.vision_reserve_bytes = std::min<uint64_t>(256ULL << 20, cap_b);
+          uint64_t reserve_bytes = 0;
+          int vis_max_tok_res = 0;
+          const int vis_mode_res = vision::parse_vision_weights_mode();
+          try {
+            auto compute_reserve = [&](const vision::VisionConfig& vcfg) -> uint64_t {
+              if (o.count("vision-max-tokens")) {
+                vis_max_tok_res = parse_strict_int(get(o, "vision-max-tokens", "1024"), "--vision-max-tokens");
+              } else {
+                const int64_t factor = static_cast<int64_t>(std::max(1, vcfg.patch_size)) *
+                                       static_cast<int64_t>(std::max(1, vcfg.spatial_merge_size));
+                const int64_t unit_px = factor * factor;
+                const int64_t px = (vcfg.default_max_pixels > 0) ? vcfg.default_max_pixels : 1003520;
+                vis_max_tok_res = static_cast<int>((px + unit_px - 1) / unit_px + 4);
+              }
+              if (vis_max_tok_res < 4) vis_max_tok_res = 4;
+              if (vis_max_tok_res > 16384) vis_max_tok_res = 16384;
+              return vision::vision_reserve_bytes(vcfg, vis_max_tok_res, vis_mode_res);
+            };
+            if (!mm_res.empty()) {
+              const auto mmf_local = gguf::ModelFiles::open(platform::utf8_path(mm_res));
+              reserve_bytes = compute_reserve(vision::parse_vision_config(mmf_local));
+            } else {
+              reserve_bytes = compute_reserve(vision::parse_vision_config(mf));
+            }
+            const uint64_t ref_vram = has_multi_stages ? min_stage_eff_vram : eff_vram;
+            const uint64_t cap_b = (ref_vram > 0) ? (ref_vram / 3ULL) : (2ULL << 30);
+            c.vision_reserve_bytes = std::min(reserve_bytes, cap_b);
+            std::fprintf(stderr, "[vision] reserve: mode=%s max_tokens=%d reserve=%.1f MiB (planned %.1f MiB, cap %.1f MiB)\n",
+                         vis_mode_res == 1 ? "stream" : (vis_mode_res == 2 ? "resident" : "auto"),
+                         vis_max_tok_res,
+                         static_cast<double>(c.vision_reserve_bytes) / 1048576.0,
+                         static_cast<double>(reserve_bytes) / 1048576.0,
+                         static_cast<double>(cap_b) / 1048576.0);
+          } catch (const std::exception& ex) {
+            std::fprintf(stderr, "[vision] reserve: config parse failed (%s); using 256 MiB fallback\n", ex.what());
+          }
+          if (c.vision_reserve_bytes == 0) {
+            const uint64_t ref_vram = has_multi_stages ? min_stage_eff_vram : eff_vram;
+            const uint64_t cap_b = (ref_vram > 0) ? std::min<uint64_t>(384ULL << 20, ref_vram / 8ULL) : (256ULL << 20);
+            c.vision_reserve_bytes = std::min<uint64_t>(256ULL << 20, cap_b);
+          }
         }
       }
     }
@@ -2507,7 +2547,30 @@ class GpuBackend final : public Backend {
             vision_enc_->set_default_max_pixels(static_cast<int64_t>(explicit_vis_max_tok) * patch_px * patch_px);
           }
           info_.has_vision = true;
-          info_.vision_device = (pp && !pp->config().stages.empty()) ? pp->config().stages[0].device : c.device;
+          int vis_dev = (pp && !pp->config().stages.empty()) ? pp->config().stages[0].device : c.device;
+          if (const auto env_vdev = platform::env_utf8("VX_VISION_DEVICE"); env_vdev && !env_vdev->empty()) {
+            char* end = nullptr;
+            const long v = std::strtol(env_vdev->c_str(), &end, 10);
+            if (end != env_vdev->c_str() && *end == '\0' && v >= 0 && v < 32) {
+              vis_dev = static_cast<int>(v);
+            } else {
+              std::fprintf(stderr, "vx: warning: ignoring invalid VX_VISION_DEVICE='%s'\n", env_vdev->c_str());
+            }
+          }
+          info_.vision_device = vis_dev;
+          const auto& vcfg = vision_enc_->config();
+          int vis_max_tok_log = explicit_vis_max_tok;
+          if (vis_max_tok_log <= 0) {
+            const int64_t factor = static_cast<int64_t>(std::max(1, vcfg.patch_size)) *
+                                   static_cast<int64_t>(std::max(1, vcfg.spatial_merge_size));
+            const int64_t unit_px = factor * factor;
+            const int64_t px = (vcfg.default_max_pixels > 0) ? vcfg.default_max_pixels : 1003520;
+            vis_max_tok_log = static_cast<int>((px + unit_px - 1) / unit_px + 4);
+          }
+          const int vis_mode_log = vision::parse_vision_weights_mode();
+          std::fprintf(stderr, "[vision] mode=%s max_tokens=%d device=%d reserve=%.1f MiB\n",
+                       vis_mode_log == 1 ? "stream" : (vis_mode_log == 2 ? "resident" : "auto"),
+                       vis_max_tok_log, vis_dev, static_cast<double>(c.vision_reserve_bytes) / 1048576.0);
           notes += vision_enc_->summary() + "\n";
         }
       }

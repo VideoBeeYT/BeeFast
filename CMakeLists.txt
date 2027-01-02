@@ -154,7 +154,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 option(VX_WERROR "Treat compiler warnings as errors" OFF)
-option(VX_QWEN4_ONLY "Minimal Qwen4/MoE-only build: stub unrelated model CUDA engines (mistral5/gemma4/vision/kcheck/fitq2)" OFF)
+option(VX_QWEN4_ONLY "Minimal Qwen4/MoE-only build: stub unrelated model CUDA engines (mistral5/gemma4/vision-other/kcheck/fitq2); Qwen4 ViT vision CUDA stays enabled" OFF)
 if(MSVC)
   add_compile_options(
     "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<STREQUAL:$<TARGET_PROPERTY:NAME>,vxserve_tp>>>:/W4>"

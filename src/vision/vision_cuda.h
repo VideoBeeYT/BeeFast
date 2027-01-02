@@ -51,6 +51,30 @@ struct VisionLayerWeights {
   std::vector<float> k_norm_w;          // [d_head]
 };
 
+// Raw mmap view of one GGUF tensor (no host copy): type 0=F32, 1=F16, 30=BF16.
+struct VisionRawTensor {
+  const void* data = nullptr;
+  uint32_t type = 0;
+  uint64_t n = 0;
+};
+
+struct VisionRawLayerWeights {
+  VisionRawTensor ln1_w, ln1_b;
+  VisionRawTensor qkv_w, qkv_b;
+  VisionRawTensor out_w, out_b;
+  VisionRawTensor ln2_w, ln2_b;
+  VisionRawTensor up_w, up_b;
+  VisionRawTensor dn_w, dn_b;
+};
+
+struct VisionRawWeights {
+  VisionRawTensor patch_w0, patch_w1, patch_b, pos_emb;
+  VisionRawTensor post_ln_w, post_ln_b;
+  VisionRawTensor mm0_w, mm0_b, mm2_w, mm2_b;
+  std::vector<VisionRawLayerWeights> layers;
+  uint64_t linear_bytes = 0;  // FP16 bytes of every linear weight after conversion
+};
+
 struct VisionCudaRequest {
   VisionArch vision_arch = VisionArch::Qwen4VL;
   VisionWeightQuant weight_quant = VisionWeightQuant::FP16;
@@ -104,6 +128,19 @@ struct VisionCudaRequest {
 
   // Output (host buffer pre-allocated to [n_merged * out_dim] FP32):
   float* out_embeds = nullptr;
+
+  // Phase 2 Qwen4VL raw-mmproj path (mmap BF16/F32 tensors, Neo-style streaming or resident cache).
+  // When raw_layers != nullptr the backend reads weights straight from raw_* (no host FP16 vectors).
+  bool raw_weights = false;
+  const VisionRawLayerWeights* raw_layers = nullptr;
+  VisionRawTensor raw_patch_w0, raw_patch_w1, raw_patch_b, raw_pos_emb;
+  VisionRawTensor raw_post_ln_w, raw_post_ln_b;
+  VisionRawTensor raw_mm0_w, raw_mm0_b, raw_mm2_w, raw_mm2_b;
+  int weights_mode = 0;       // 0 auto (resident if it fits), 1 stream (zero permanent weight VRAM), 2 resident
+  int ws_max_patches = 0;     // pooled workspace capacity in patches (0 -> n_patches)
+  int ws_max_merged = 0;      // pooled workspace capacity in merged tokens (0 -> n_merged)
+  bool ffn_gelu_tanh = true;  // Qwen4 FFN GELU (clip.use_gelu -> tanh)
+  bool merger_gelu_tanh = false;  // Qwen4 merger GELU (upstream+HF erf by default)
 };
 
 using CudaVisionForwardFn = bool (*)(const VisionCudaRequest& req, std::string* err_out);

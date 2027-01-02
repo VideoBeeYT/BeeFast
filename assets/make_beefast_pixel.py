@@ -119,7 +119,7 @@ def banner():
     c.text(36 + c.tw("Bee", 24) + 2, 12, "Fast", 24, HONEY)
     c.rect(232, 12, 60, 14, fill=CARD2)
     c.frame(232, 12, 60, 14, HONEY)
-    c.text(262, 19, "v0.4.0", 8, HLIT, anchor="mm")
+    c.text(262, 19, "v0.5.0", 8, HLIT, anchor="mm")
     c.text(36, 44, "Qwen4-35B-A3B inference for", 8, MUTED)
     c.text(36, 56, "Tesla V100 / V100S (sm_70)", 8, MUTED)
     c.text(10, 70, "8,148 PREFILL", 8, HLIT)

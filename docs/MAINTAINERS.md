@@ -137,11 +137,11 @@ bash tests/test_cli.sh           # if present
 ./scripts/beefast bench all --dry-run
 ```
 
-`VX_QWEN4_ONLY=ON` (`bee-qwen4` preset) compiles about 15 CUDA translation
-units and stubs unrelated backends; `vx gpu-kcheck` returns 2 and vision CUDA
-is absent. `engine_pf_gemm.cu` is the slowest TU (~11 min on the test Xeon).
-A changed CUDA file rebuilds only that TU, the archive, and link. See
-`docs/BUILD.md`.
+`VX_QWEN4_ONLY=ON` (`bee-qwen4` preset) compiles the Qwen4 CUDA translation
+units including Qwen4 ViT vision (`src/vision/vision_cuda.cu`) and stubs
+unrelated backends; `vx gpu-kcheck` returns 2. `engine.cu` and
+`engine_pf_gemm.cu` are the slowest TUs on the test Xeon. A changed CUDA file
+rebuilds only that TU, the archive, and link. See `docs/BUILD.md`.
 
 ## Benchmark commands (manual/raw engine)
 

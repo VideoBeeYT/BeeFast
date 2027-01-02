@@ -11,7 +11,7 @@
 #include "core/sha256.h"
 
 #ifndef VX_VERSION_STR
-#define VX_VERSION_STR "0.4.0"
+#define VX_VERSION_STR "0.5.0"
 #endif
 #ifndef CX_BRAND_SLUG
 #define CX_BRAND_SLUG "cudaxceed"

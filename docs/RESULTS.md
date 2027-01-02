@@ -1,6 +1,6 @@
 # BeeFast Benchmark Results
 
-Snapshot date: 2026-12-29. All numbers below were measured on the single test
+Snapshot date: 2027-01-02 (vision added; earlier numbers from 2026-12-29). All numbers below were measured on the single test
 rig described here; they have not been independently reproduced. Results vary
 with cards, host, drivers, cooling, ambient, model revisions and flags.
 
@@ -12,6 +12,7 @@ with cards, host, drivers, cooling, ambient, model revisions and flags.
 | Decode, code prompt, 256 tokens, greedy T=0 | **403.8 tok/s median / 422.1 tok/s peak** | 500 tok/s | 81% median / 84% peak, **not reached** |
 | Speculation efficiency | E[tau] 9.68 (765 tokens / 79 windows) | - | mean accepted window length |
 | Decode TTFT | 121 ms | - | first token after prompt prefill |
+| Vision, Qwen4 BF16/F32 mmproj on CUDA (v0.5.0) | **0.51 s encode / 1.09 s wall** (480 tok); **2.20 s encode / 2.68 s wall** (1024 tok, warm resident) | <1 s overall | 480-token image under 1 s; 1024-token still above target; first image +5.84 s for resident cache |
 
 **v0.4.0 community results (PR #2 / PR #5; not re-run on this reference rig yet):**
 - P2P fast prefill (PR #2): **8,148 tok/s at 200 W**, **8,213 tok/s at 250 W** on a 4,096-token prompt (+24-36% across 2K-46K; previous v0.3.0: 6,055 tok/s in 0.676 s). Method: four CUDA expert streams, two-half reads, unpack-ahead.
@@ -24,6 +25,36 @@ The original **6,000 tok/s prefill milestone is reached** (6,055 tok/s in
 1M context - are **not yet reached**. BeeFast is under active development;
 treat every number as one data point on one rig, not a guarantee. Version
 history and progress: [docs/VERSIONS.md](VERSIONS.md).
+
+## Vision (Qwen4 mmproj CUDA)
+
+Measured on 2027-01-02 with the v0.5.0 build (`origin/main` `1469cdb` plus the
+nvcc cast fix), `mmproj-BF16.gguf` (902.8 MB BF16/F32, 27-layer ViT, 27L
+Qwen3-VL merger), `--vision-max-tokens 1024`, `VX_VISION_WEIGHTS=auto`
+(resident selected: 847.5 MiB FP16 cache, 138.6 MiB pooled workspace, 0.0 MiB
+streaming slots), greedy T=0, thinking off, server on port 8094. Images were
+synthetic 1024x1024, 1024x768 and 768x640 screenshots plus
+`/home/gabriels/hard-gui-test.png`; all visible labels were read exactly.
+
+| Image / grid | Vision tokens | Warm CUDA encode | Preprocess | Vision log total | HTTP wall (encode + LLM) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 768x640 -> 48x40 | 480 | 509.9 ms | 30.6 ms | 544.4 ms | 1.086 s |
+| 1024x768 -> 64x48 | 768 | 1,267.8 ms | 38.0 ms | 1,310.2 ms | 2.000 s |
+| 1024x1024 -> 64x64 | 1024 | 2,199.1 ms | 56.0 ms | 2,260.5 ms | 2.682 s |
+
+- First 1024-token image (cold resident load): **8,220.8 ms** total, of which
+  **5,835.5 ms** was reading/converting the resident cache; warm encode was
+  **8,092.4 ms** on that first image, then 2,199.1 ms on a fresh warm image.
+- Quality path: the raw BF16/F32 mmproj is mmap-read directly (no 0.9 GB host
+  heap copy) and never quantized. BF16 linears become FP16 for Tensor Core GEMMs
+  with FP32 accumulation; norms, biases, position embeddings and attention stay
+  FP32; `v.patch_embd.weight` and `.1` run as two separate FP16 GEMMs summed in
+  FP32. `VX_VISION_GELU=auto` selects tanh for FFN (`clip.use_gelu`) and erf
+  for the merger.
+- The <1 s overall target is met for the 480-token image, **not yet** for
+  768/1024-token images; the 1024-token warm path still needs optimization.
+  GPU ECC corrected/uncorrected stayed 0/0 and retired pages pending = No
+  after the run.
 
 ## Context support
 

@@ -4,7 +4,7 @@ All notable changes to BeeFast are documented here. Versions use semantic
 versioning and every release has a matching git tag and GitHub Release; see
 [docs/VERSIONS.md](docs/VERSIONS.md) for the progress table.
 
-## Unreleased
+## 0.5.0 - 2027-01-02
 
 ### Added
 
@@ -59,6 +59,13 @@ versioning and every release has a matching git tag and GitHub Release; see
 
 ### Fixed
 
+- **Vision CUDA nvcc cast fix:** the resident patch `W1` conversion now uses
+  `reinterpret_cast<const float*>` for the F32 byte offset, fixing the nvcc
+  `invalid type conversion` error when building `vision_cuda.cu`.
+- **PR #8-#10 merged:** ask-link-before-load for TP-EP, lossless drawn drafts
+  (`VX_DFLASH2_DRAW`, opt-in), and 16-byte packed direct-link swaps
+  (`VX_TP_PUSH_PACK`, opt-in). The reference serve script enables
+  `VX_TP_PUSH_PACK=1 VX_TP_LL8=0 VX_DFLASH2_DRAW=0.5 VX_TP_PUSH_SPLIT=1`.
 - **GitHub release notes for v0.4.0 and v0.3.2 no longer show literal `?`** in place of dashes/arrows in titles and progress ranges; the published release bodies were re-saved with ASCII punctuation.
 - **README top badges no longer show the UPSTREAM pill** (its badge SVG was removed); the upstream credit and MIT notice remain in the Credits section and `NOTICE.md`.
 - **Wave1b host fixture matches the `VX_TP_PUSH_SPLIT` default-on:** it still expected the old off-by-default behaviour and failed on main.

@@ -1,7 +1,7 @@
 <div align="center">
-<a href="https://github.com/VideoBeeYT/BeeFast/releases/tag/v0.4.0"><img src="assets/beefast-banner.png" alt="BeeFast - Qwen4-35B-A3B inference for Tesla V100 / V100S (sm_70)" width="100%"></a>
+<a href="https://github.com/VideoBeeYT/BeeFast/releases/tag/v0.5.0"><img src="assets/beefast-banner.png" alt="BeeFast - Qwen4-35B-A3B inference for Tesla V100 / V100S (sm_70)" width="100%"></a>
 <br><br>
-<a href="https://github.com/VideoBeeYT/BeeFast/releases/tag/v0.4.0"><img src="assets/badges/version.svg" alt="Version v0.4.0"></a>
+<a href="https://github.com/VideoBeeYT/BeeFast/releases/tag/v0.5.0"><img src="assets/badges/version.svg" alt="Version v0.5.0"></a>
 <a href="#supported-gpus-and-safety"><img src="assets/badges/arch.svg" alt="Arch: V100 / V100S sm_70"></a>
 <a href="#-current-headline-results"><img src="assets/badges/scope.svg" alt="Scope: Qwen4-35B-A3B"></a>
 <a href="LICENSE"><img src="assets/badges/license.svg" alt="License: MIT"></a>
@@ -16,7 +16,7 @@
 <img src="assets/beefast-results.png" alt="BeeFast results on 2x Tesla V100-16GB" width="92%">
 </div>
 
-**Current version: [v0.4.0](https://github.com/VideoBeeYT/BeeFast/releases/tag/v0.4.0)** · [version history and progress](docs/VERSIONS.md) · [Releases](https://github.com/VideoBeeYT/BeeFast/releases)
+**Current version: [v0.5.0](https://github.com/VideoBeeYT/BeeFast/releases/tag/v0.5.0)** · [version history and progress](docs/VERSIONS.md) · [Releases](https://github.com/VideoBeeYT/BeeFast/releases)
 
 **Status: under active development.** These are current numbers from one
 2x V100-PCIE-16GB test rig, not guarantees. The **6,000 tok/s prefill milestone
@@ -35,10 +35,18 @@ stretch targets: **500 tok/s single-stream decode** and **1M context** are
 | Decode, code prompt, 256 tokens, greedy T=0 | **403.8 tok/s median / 422.1 tok/s peak**; **428.2 tok/s** with PR #9 drawn drafts (opt-in, contributor 250 W rig) | 500 tok/s | ~81% / 84% of target (86% with draw), not reached |
 | Decode speculation | **E[tau] 9.68** (765 tokens / 79 windows) | - | mean accepted window length |
 | Decode TTFT | **121 ms** | - | first token after prompt prefill |
+| Vision, Qwen4 BF16/F32 mmproj on CUDA | **0.51 s encode / 1.09 s wall** (480 tok); **2.20 s encode / 2.68 s wall** (1024 tok, warm resident; first load +5.84 s) | <1 s overall | 480-token image under 1 s wall; 1024-token image still above target; all test labels read exactly |
 
 One rig, one card pair, limited repetitions; results vary with cards, host,
 driver, cooling, ambient and model revisions. Full methodology, flags,
 command lines and earlier baseline history: [docs/RESULTS.md](docs/RESULTS.md).
+
+**Vision input (v0.5.0):** pass a Qwen4 mmproj with `--mmproj` and
+`--vision-max-tokens 1024`. The raw BF16/F32 mmproj stays in its read-only
+mmap (no 0.9 GB host copy); the CUDA encoder uses FP16 Tensor Core GEMMs with
+FP32 accumulate and keeps all norms, biases, position embeddings and attention
+in FP32. The released BF16/F32 weights are not quantized. See
+[Vision](docs/RESULTS.md#vision-qwen4-mmproj-cuda) for measurements and flags.
 Engine overview diagram: [assets/architecture.png](assets/architecture.png).
 
 ## 🚀 Concurrent agents (4 slots, 2x V100-16GB)

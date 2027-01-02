@@ -227,7 +227,7 @@ def milestone():
     c.text(24, 214, "VideoBeeYT/BeeFast", 16, TEXT)
     c.text(380, 204, "* Star & Watch", 8, GREEN, anchor="ra")
 
-    c.text(10, 242, "experimental open-source Qwen4 engine for V100 / V100S", 8, DIM)
+    c.text(10, 242, "experimental open-source Qwen4 engine for V100", 8, DIM)
     return c.save(HERE / "px-milestone.png")
 
 
@@ -282,7 +282,7 @@ def discord():
     c.text(380, 208, "Companion:", 8, GREEN, anchor="ra")
     c.text(380, 218, "UnderVolta", 8, GREEN, anchor="ra")
 
-    c.text(10, 243, "experimental open-source Qwen4 engine for V100 / V100S (sm_70)", 8, DIM)
+    c.text(10, 243, "open-source Qwen4 engine for V100 / V100S", 8, DIM)
     return c.save(HERE / "px-discord.png")
 
 

@@ -159,7 +159,7 @@ def results():
     c.text(214, 76, "428.2", 24, TEXT)
     c.text(214 + c.tw("428.2", 24) + 8, 92, "tok/s", 8, HONEY)
     w = int(c.tw("PR #9 OPT-IN", 8)) + 12
-    c.pill(380 - w, 62, "PR #9 OPT-IN", HONEY)
+    c.pill(380 - w, 58, "PR #9 OPT-IN", HONEY)
     c.text(214, 116, "PR#9 drafts 250W rig", 8, MUTED)
     c.text(214, 126, "TARGET 500 - 86%", 8, DIM)
     c.bar(214, 138, 166, 428.2 / 500.0, HONEY)
@@ -259,7 +259,7 @@ def discord():
     c.text(214, 76, "403.8", 24, TEXT)
     c.text(214 + c.tw("403.8", 24) + 8, 92, "tok/s", 8, HONEY)
     w = int(c.tw("PEAK 422.1", 8)) + 12
-    c.pill(380 - w, 62, "PEAK 422.1", HONEY)
+    c.pill(380 - w, 58, "PEAK 422.1", HONEY)
     c.text(214, 114, "Median 3 | no-relax", 8, MUTED)
     c.text(214, 124, "TARGET 500 - 81%", 8, DIM)
     c.bar(214, 136, 166, 403.8 / 500.0, HONEY)

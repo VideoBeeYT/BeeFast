@@ -6,6 +6,13 @@ versioning and every release has a matching git tag and GitHub Release; see
 
 ## Unreleased
 
+### Added
+
+- **Self-healing serve service docs:** `docs/QUICKSTART.md` now shows a
+  systemd unit/drop-in for the inference server with `Restart=on-failure`,
+  `RestartSec=10` and `OOMScoreAdjust=-500`, so an OOM kill on a tight-memory
+  host no longer leaves the server down and returning 502s.
+
 ### Changed
 
 - **16-byte swap packets, by Sibalabs:**

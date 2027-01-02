@@ -145,6 +145,57 @@ The keeper locks ~11 GB of host RAM. Do not run it next to another large memory
 user; skip it (`--no-keeper` / `--no-mlock`) if memory is tight and accept
 slower warm-up.
 
+### Run as a self-healing systemd service
+
+Host RAM is tight (especially on 16 GB hosts with the PLE keeper locked), so the
+server can be OOM-killed under pressure. A plain `Type=simple` unit without
+`Restart=` then stays dead and every request returns 502 until it is started by
+hand. Use a wrapper script for the environment/flags, and add restart and OOM
+protection to the unit:
+
+```ini
+# /etc/systemd/system/beefast-harness.service
+[Unit]
+Description=BeeFast Qwen4 harness serve (127.0.0.1:8094)
+After=network-online.target beefast-ple-keeper.service
+Wants=beefast-ple-keeper.service
+
+[Service]
+Type=simple
+User=gabriels
+WorkingDirectory=/home/gabriels/BeeFast
+ExecStart=/home/gabriels/BeeFast/run-harness-8094.sh
+Restart=on-failure
+RestartSec=10
+OOMScoreAdjust=-500
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`Restart=on-failure` + `RestartSec=10` brings inference back automatically after
+an OOM kill or crash; `OOMScoreAdjust=-500` makes the kernel prefer other
+processes (such as the PLE keeper or page cache) over the inference server if
+memory runs out. Apply the same keys to an existing unit with a drop-in:
+
+```bash
+sudo mkdir -p /etc/systemd/system/beefast-harness.service.d
+sudo tee /etc/systemd/system/beefast-harness.service.d/override.conf <<'EOF'
+[Service]
+Restart=on-failure
+RestartSec=10
+OOMScoreAdjust=-500
+EOF
+sudo systemctl daemon-reload
+```
+
+`Restart=` takes effect for future exits right after `daemon-reload`. To apply
+the OOM score to an already running process without restarting the server:
+
+```bash
+echo -500 | sudo tee /proc/$(pgrep -x vx | head -1)/oom_score_adj
+```
+
 ## Configuration
 
 `beefast` stores settings in `~/.config/beefast/config` (override with

@@ -1,5 +1,5 @@
 <div align="center">
-<a href="https://github.com/VideoBeeYT/BeeFast/releases/tag/v0.4.0"><img src="assets/beefast-banner.svg" alt="BeeFast - Qwen4-35B-A3B inference for Tesla V100 / V100S (sm_70)" width="100%"></a>
+<a href="https://github.com/VideoBeeYT/BeeFast/releases/tag/v0.4.0"><img src="assets/beefast-banner.png" alt="BeeFast - Qwen4-35B-A3B inference for Tesla V100 / V100S (sm_70)" width="100%"></a>
 <br><br>
 <a href="https://github.com/VideoBeeYT/BeeFast/releases/tag/v0.4.0"><img src="assets/badges/version.svg" alt="Version v0.4.0"></a>
 <a href="#supported-gpus-and-safety"><img src="assets/badges/arch.svg" alt="Arch: V100 / V100S sm_70"></a>
